@@ -12,8 +12,8 @@ android {
         applicationId = "com.example.universal"
         minSdk = 24
         targetSdk = 33
-        versionCode = 3
-        versionName = "1.2.1"
+        versionCode = 4
+        versionName = "1.3.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -29,6 +29,8 @@ android {
     }
 
     buildTypes {
+        // This is the build people install, so nothing may attach to it and read its saved keys.
+        debug { isDebuggable = false }
         release {
             isMinifyEnabled = false
             proguardFiles(

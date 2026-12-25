@@ -18,6 +18,69 @@
             android:orientation="vertical"
             android:padding="16dp">
 
+            <!-- The one thing PhoneClaw needs next. Hidden once it has everything. -->
+            <com.google.android.material.card.MaterialCardView
+                android:id="@+id/setupCard"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="16dp"
+                android:visibility="gone"
+                app:cardBackgroundColor="#1e1e2e"
+                app:cardCornerRadius="16dp"
+                app:cardElevation="8dp"
+                app:strokeColor="#89b4fa"
+                app:strokeWidth="2dp">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:padding="20dp">
+
+                    <TextView
+                        android:id="@+id/setupTitle"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:textColor="#cdd6f4"
+                        android:textSize="18sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/setupText"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:lineSpacingMultiplier="1.15"
+                        android:textColor="#bac2de"
+                        android:textSize="15sp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/setupButton"
+                        style="@style/Widget.Material3.Button.UnelevatedButton"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        android:minHeight="52dp"
+                        android:textColor="#11111b"
+                        android:textSize="16sp"
+                        android:textStyle="bold"
+                        app:backgroundTint="#89b4fa"
+                        app:cornerRadius="12dp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/setupSecondButton"
+                        style="@style/Widget.Material3.Button.UnelevatedButton"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:minHeight="52dp"
+                        android:textColor="#11111b"
+                        android:textSize="16sp"
+                        android:textStyle="bold"
+                        app:backgroundTint="#89b4fa"
+                        app:cornerRadius="12dp" />
+                </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
+
             <!-- Status Card -->
             <com.google.android.material.card.MaterialCardView
                 android:layout_width="match_parent"
@@ -38,7 +101,7 @@
                     <TextView
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:text="System Status"
+                        android:text="PhoneClaw"
                         android:textSize="18sp"
                         android:textColor="#cdd6f4"
                         android:textStyle="bold"
@@ -48,12 +111,60 @@
                         android:id="@+id/statusText"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:text="Initializing voice automation system..."
+                        android:text="Starting..."
                         android:textSize="14sp"
                         android:textColor="#a6e3a1"
                         android:background="@drawable/status_background"
                         android:padding="12dp"
                         android:drawablePadding="8dp" />
+
+                    <com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton
+                        android:id="@+id/microphoneButton"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_gravity="center"
+                        android:layout_marginTop="24dp"
+                        android:text="Tap to Speak"
+                        android:textColor="#11111b"
+                        android:textSize="16sp"
+                        app:backgroundTint="#89b4fa"
+                        app:elevation="6dp"
+                        app:icon="@android:drawable/ic_btn_speak_now"
+                        app:iconTint="#11111b" />
+
+                    <com.google.android.material.textfield.TextInputLayout
+                        android:id="@+id/commandBox"
+                        style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="20dp"
+                        android:layout_marginBottom="8dp"
+                        android:hint="Or type a command"
+                        android:textColorHint="#bac2de"
+                        app:boxBackgroundColor="#313244"
+                        app:boxCornerRadiusBottomEnd="12dp"
+                        app:boxCornerRadiusBottomStart="12dp"
+                        app:boxCornerRadiusTopEnd="12dp"
+                        app:boxCornerRadiusTopStart="12dp"
+                        app:boxStrokeColor="#89b4fa"
+                        app:boxStrokeWidth="0dp"
+                        app:boxStrokeWidthFocused="2dp"
+                        app:endIconContentDescription="Send command"
+                        app:endIconDrawable="@android:drawable/ic_menu_send"
+                        app:endIconMode="custom"
+                        app:endIconTint="#89b4fa"
+                        app:hintTextColor="#89b4fa">
+
+                        <com.google.android.material.textfield.TextInputEditText
+                            android:id="@+id/commandInput"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:imeOptions="actionSend"
+                            android:inputType="textCapSentences|textAutoCorrect"
+                            android:maxLines="1"
+                            android:textColor="#cdd6f4"
+                            android:textSize="16sp" />
+                    </com.google.android.material.textfield.TextInputLayout>
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/selectModelButton"
@@ -82,20 +193,6 @@
                         app:strokeColor="#45475a"
                         app:strokeWidth="1dp"
                         style="@style/Widget.Material3.Button.OutlinedButton" />
-<!-- Add this FloatingActionButton to your existing layout -->
-<com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton
-    android:id="@+id/microphoneButton"
-    android:layout_width="wrap_content"
-    android:layout_height="wrap_content"
-    android:layout_gravity="bottom|center"
-    android:layout_marginTop="24dp"
-    android:text="🎤 Tap to Speak"
-    android:textColor="#11111b"
-    app:iconTint="#11111b"
-    android:textSize="16sp"
-    app:icon="@android:drawable/ic_btn_speak_now"
-    app:backgroundTint="#89b4fa"
-    app:elevation="6dp" />
                 </LinearLayout>
 
             </com.google.android.material.card.MaterialCardView>

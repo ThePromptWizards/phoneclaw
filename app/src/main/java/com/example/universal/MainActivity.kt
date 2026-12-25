@@ -1,4 +1,9 @@
 package com.example.universal
+import android.accessibilityservice.AccessibilityService
+import android.os.SystemClock
+import android.view.KeyEvent
+import android.view.inputmethod.InputMethodManager
+import kotlin.math.roundToInt
 import com.example.universal.BuildConfig
 import android.util.Base64
 import android.speech.RecognitionListener
@@ -69,19 +74,13 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 import android.media.AudioManager
-import android.bluetooth.BluetoothAdapter
-import android.net.wifi.WifiManager
 import android.provider.ContactsContract
-import android.telephony.SmsManager
 import android.os.Vibrator
 import android.os.VibrationEffect
-import android.hardware.camera2.CameraManager
-import android.app.NotificationManager
 import android.provider.MediaStore
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import android.provider.AlarmClock
-import android.provider.CalendarContract
 
 import android.widget.TextView
 import android.widget.Toast
@@ -120,7 +119,6 @@ import android.location.Location
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
-import android.net.wifi.WifiNetworkSpecifier
 
 
 data class Video(
@@ -156,7 +154,6 @@ private val cannotSeeScreen =
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) "I can't see the screen. Please check that PhoneClaw is on in Accessibility settings."
     else "I can't see the screen. Please close PhoneClaw, open it again, and allow screen capture."
 
-private const val accessibilityIsOff = "I can't use the screen yet. Please turn on PhoneClaw in Accessibility settings."
 
 /** Converts Moondream's 0..1 coordinates to pixels on the screen that was captured. */
 internal fun MoondreamPoint.toPixels(screenshot: Bitmap): Pair<Float, Float> =
@@ -203,6 +200,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
         const val KEY_MOONDREAM_API_KEY = "moondream_api_key"
         const val KEY_CUSTOM_MODEL = "custom_model"
         const val KEY_REMOTE_SCRIPT = "remote_script_enabled"
+        const val KEY_TRIED_SCREEN_CONTROL = "tried_screen_control"
         const val REASONING_TOKEN_ALLOWANCE = 2000
         private val signInScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private var signIn: Deferred<Unit>? = null
@@ -218,6 +216,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
     private lateinit var speechRecognizerIntent: Intent
     private var isListening = false
     private var permissionRequestInProgress = false
+    private var microphoneAskedAt = 0L
 
     private val cronTasks = mutableMapOf<String, CronTask>()
     private val generationHistory = mutableListOf<GenerationHistory>()
@@ -229,6 +228,21 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
 
     private lateinit var toolbar: Toolbar
     private lateinit var statusText: TextView
+    private lateinit var commandInput: TextInputEditText
+    private lateinit var setupCard: View
+    private lateinit var setupTitle: TextView
+    private lateinit var setupText: TextView
+    private lateinit var setupButton: MaterialButton
+    private lateinit var setupSecondButton: MaterialButton
+    private val phone by lazy { PhoneActions(this) }
+
+    /** A command failed for lack of screen control, so the card asks for that first. */
+    @Volatile
+    private var screenWasOutOfReach = false
+
+    /** What a script last said out loud, so that the screen can show it too. */
+    @Volatile
+    private var lastSaid = ""
     private lateinit var clearScheduleButton: MaterialButton
     private lateinit var refreshButton: MaterialButton
     private lateinit var selectModelButton: MaterialButton
@@ -517,20 +531,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
         } catch (e: Exception) {
             Log.e("IPLocation", "Error parsing response from $apiUrl: ${e.message}", e)
             return emptyMap()
-        }
-    }
-
-    private fun requestLocationPermissions() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(
-                    arrayOf(
-                        Manifest.permission.ACCESS_FINE_LOCATION,
-                        Manifest.permission.ACCESS_COARSE_LOCATION
-                    ),
-                    LOCATION_PERMISSION_REQUEST
-                )
-            }
         }
     }
 
@@ -932,53 +932,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
             startActivity(settingsIntent)
         }
     }
-    @RequiresApi(Build.VERSION_CODES.Q)
-    fun connectToHiltonHonors() {
-        try {
-            val connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-
-            val specifier = WifiNetworkSpecifier.Builder()
-                .setSsid("Hilton Honors")
-                .build()
-
-            val request = NetworkRequest.Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                .setNetworkSpecifier(specifier)
-                .build()
-
-            val networkCallback = object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) {
-                    runOnUiThread {
-                        speakText("Connected to Hilton Honors Wi-Fi. Checking for captive portal.")
-                    }
-
-                    connectivityManager.bindProcessToNetwork(network)
-                    val caps = connectivityManager.getNetworkCapabilities(network)
-                    val isCaptive = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL) == true
-
-
-                        openBrowserCaptivePortal()
-
-
-                }
-
-                override fun onUnavailable() {
-                    runOnUiThread { speakText("Could not connect to Hilton Honors.") }
-                }
-
-                override fun onLost(network: Network) {
-                    runOnUiThread { speakText("Hilton Honors connection lost.") }
-                    connectivityManager.bindProcessToNetwork(null)
-                }
-            }
-
-            connectivityManager.requestNetwork(request, networkCallback)
-            speakText("Attempting to connect to Hilton Honors Wi-Fi.")
-        } catch (e: Exception) {
-            Log.e("HiltonWiFi", "Error connecting: ${e.message}")
-            speakText("Error connecting to Hilton Honors network.")
-        }
-    }
 
     private fun openCaptivePortalFallback() {
         val intent = Intent(Intent.ACTION_VIEW).apply {
@@ -1074,8 +1027,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
             startActivity(Intent(this, ScreenshotActivity::class.java))
         }
 
-        checkAccessibilityPermission()
-
         loadCronTasks()
         loadGenerationHistory()
         addTestHistoryItems()
@@ -1105,7 +1056,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
                 initializeSpeechRecognition()
             }
             else -> {
-                requestMicrophonePermission()
+                requestMicrophonePermission(tapped = false)
             }
         }
     }
@@ -1113,6 +1064,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
     private fun startPushToTalkListening() {
         if (!isPermissionGranted()) {
             requestMicrophonePermission()
+            return
+        }
+
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            speakText("This phone has no voice typing. Type your command instead.")
+            updateStatusWithAnimation("This phone has no voice typing. Type your command below.")
+            commandInput.requestFocus()
             return
         }
 
@@ -1158,7 +1116,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
 
     private fun resetMicrophoneButton() {
         runOnUiThread {
-            microphoneButton?.text = "🎤 Tap to Speak"
+            microphoneButton?.text = "Tap to Speak"
             microphoneButton?.setBackgroundColor(0xFF89b4fa.toInt())
             microphoneButton?.clearAnimation()
         }
@@ -1177,6 +1135,12 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
 
     private fun initializeModernUI() {
         statusText = findViewById(R.id.statusText)
+        commandInput = findViewById(R.id.commandInput)
+        setupCard = findViewById(R.id.setupCard)
+        setupTitle = findViewById(R.id.setupTitle)
+        setupText = findViewById(R.id.setupText)
+        setupButton = findViewById(R.id.setupButton)
+        setupSecondButton = findViewById(R.id.setupSecondButton)
         clearScheduleButton = findViewById(R.id.clearScheduleButton)
         refreshButton = findViewById(R.id.refreshButton)
         selectModelButton = findViewById(R.id.selectModelButton)
@@ -1195,6 +1159,12 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
                 else -> "Tab $position"
             }
         }.attach()
+
+        findViewById<TextInputLayout>(R.id.commandBox).setEndIconOnClickListener { sendTypedCommand() }
+        commandInput.setOnEditorActionListener { _, _, _ ->
+            sendTypedCommand()
+            true
+        }
 
         clearScheduleButton.setOnClickListener {
             animateButtonClick(it)
@@ -1218,6 +1188,15 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
         }
 
         Log.d("MainActivity", "Modern UI initialized successfully")
+    }
+
+    private fun sendTypedCommand() {
+        val command = commandInput.text.toString().trim()
+        if (command.isEmpty()) return
+        commandInput.setText("")
+        commandInput.clearFocus()
+        (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(commandInput.windowToken, 0)
+        processVoiceCommand(command)
     }
 
     private fun animateButtonClick(view: View) {
@@ -1323,6 +1302,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
                 attempt.await()
                 updateApiKeysButton()
                 updateModelButton()
+                showNextSetupStep()
                 speakText("AI connected. Tap the microphone and tell me what to do.")
                 updateStatusWithAnimation("✅ AI connected - Tap button to speak")
             } catch (e: CancellationException) {
@@ -1378,6 +1358,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
                 updateModelButton()
                 updateApiKeysButton()
                 setRemoteScriptEnabled(remoteScriptSwitch.isChecked)
+                showNextSetupStep()
                 updateStatusWithAnimation("✅ Settings saved")
             }
             .setNegativeButton("Cancel", null)
@@ -3263,10 +3244,10 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
         }
     }
 
-    private fun requestMicrophonePermission() {
+    private fun requestMicrophonePermission(tapped: Boolean = true) {
         permissionRequestInProgress = true
+        microphoneAskedAt = if (tapped) SystemClock.elapsedRealtime() else 0
         updateStatusWithAnimation("⚠️ Requesting microphone permission...")
-        speakText("Requesting microphone permission. Please allow access when prompted.")
 
         ActivityCompat.requestPermissions(
             this,
@@ -3354,12 +3335,17 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
         if (requestCode == MICROPHONE_PERMISSION_REQUEST) {
             if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
                 updateStatusWithAnimation("✅ Microphone ready - Tap button to speak")
-                speakText("Microphone permission granted. Tap the button to give commands.")
+                speakText("Thanks. Tap the microphone and tell me what to do.")
                 initializeSpeechRecognition()
             } else {
-                updateStatusWithAnimation("❌ Microphone permission required")
-                speakText("Microphone permission required for voice control.")
+                updateStatusWithAnimation("The microphone is off. You can type a command instead.")
+                // Once refused for good, Android answers at once without asking, and only its own settings page can allow it.
+                if (microphoneAskedAt > 0 && SystemClock.elapsedRealtime() - microphoneAskedAt < 600) {
+                    speakText("Tap Permissions, then Microphone, and allow it")
+                    openAppInfoPage()
+                }
             }
+            showNextSetupStep()
         }
     }
 
@@ -3431,28 +3417,39 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
     private fun processVoiceCommand(spokenText: String) {
         if (isDestroyed) return
 
-        speakText("Processing your command: $spokenText")
-
         mainScope.launch {
             try {
-                Log.d("MainActivity", "Generating automation code for: $spokenText")
-                val automationCode = generateAutomationCodeWithFallback(spokenText)
-
-                Log.d("MainActivity", "Generated code: ${automationCode.take(100)}...")
-
-                if (automationCode.isNotEmpty()) {
-                    addToHistory(spokenText, automationCode)
-
-                    updateStatusWithAnimation("⚡ Executing automation...")
-                    speakText("Executing automation code")
-                    val worked = executeGeneratedCode(automationCode)
-                    if (worked) speakText("Command executed successfully")
-                    updateStatusWithAnimation(if (worked) "✅ Done - Tap button for next command" else "❌ Failed - Tap button to try again")
-                } else {
-                    speakText("Sorry, I couldn't generate automation code for that command")
-                    updateStatusWithAnimation("❌ Failed - Tap button to try again")
+                val simple = withContext(Dispatchers.Default) { simpleScript(spokenText, { phone.apps().keys }) }
+                if (simple == null && readSetting(KEY_OPENROUTER_API_KEY).isEmpty()) {
+                    val answer = appToOpen(spokenText)?.let { "I can't find an app called $it on this phone" }
+                        ?: "That one needs the free AI. Tap Connect AI, then ask me again."
+                    speakText(answer)
+                    updateStatusWithAnimation(answer)
+                    return@launch
                 }
-
+                if (simple == null) {
+                    updateStatusWithAnimation("💭 Working out: $spokenText")
+                    speakText("Working on it")
+                }
+                val script = simple ?: generateAutomationCode(spokenText)
+                if (script.isEmpty()) {
+                    speakText("Sorry, I couldn't work out how to do that")
+                    updateStatusWithAnimation("❌ I couldn't do that - Tap to try again")
+                    return@launch
+                }
+                addToHistory(spokenText, script)
+                if (simple == null) updateStatusWithAnimation("⚡ Doing it: $spokenText")
+                lastSaid = ""
+                val worked = executeGeneratedCode(script)
+                updateStatusWithAnimation(
+                    when {
+                        !worked -> "❌ That didn't work - Tap to try again"
+                        simple != null && lastSaid.isNotEmpty() -> lastSaid
+                        else -> "✅ Done - Tap for the next command"
+                    }
+                )
+            } catch (e: CancellationException) {
+                throw e // this screen has closed
             } catch (e: Exception) {
                 Log.e("MainActivity", "Error processing voice command: ${e.message}")
                 speakText("Error processing command: ${e.message}")
@@ -3469,203 +3466,12 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
 
     override fun onBufferReceived(buffer: ByteArray?) {}
 
-    private suspend fun generateAutomationCodeWithFallback(userCommand: String): String {
-        if (isDestroyed) return ""
-
-        try {
-            val aiCode = generateAutomationCode(userCommand)
-            if (aiCode.isNotEmpty()) {
-                return aiCode
-            }
-            return generateFallbackCode(userCommand)
-        } catch (e: Exception) {
-            Log.e("MainActivity", "Error in code generation: ${e.message}")
-            return generateFallbackCode(userCommand)
-        }
-    }
-
-    private fun generateFallbackCode(userCommand: String): String {
-        Log.d("MainActivity", "Using fallback code generation for: $userCommand")
-
-        val command = userCommand.lowercase()
-
-        return when {
-            command.contains("open tiktok") || command.contains("launch tiktok") ->
-                "speakText(\"Opening TikTok\");\nlaunchTikTok();"
-
-            command.contains("open youtube") || command.contains("launch youtube") ->
-                "speakText(\"Opening YouTube\");\nlaunchYouTube();"
-
-            command.contains("open instagram") || command.contains("launch instagram") ->
-                "speakText(\"Opening Instagram\");\nlaunchInstagram();"
-
-            command.contains("open twitter") || command.contains("launch twitter") ->
-                "speakText(\"Opening Twitter\");\nlaunchTwitter();"
-
-            command.contains("open spotify") || command.contains("launch spotify") ->
-                "speakText(\"Opening Spotify\");\nlaunchSpotify();"
-
-            command.contains("open netflix") || command.contains("launch netflix") ->
-                "speakText(\"Opening Netflix\");\nlaunchNetflix();"
-
-            command.contains("open reddit") || command.contains("launch reddit") ->
-                "speakText(\"Opening Reddit\");\nlaunchReddit();"
-
-            command.contains("open medium") || command.contains("launch medium") ->
-                "speakText(\"Opening Medium\");\nlaunchMedium();"
-
-            command.contains("open telegram") || command.contains("launch telegram") ->
-                "speakText(\"Opening Telegram\");\nlaunchTelegram();"
-
-            command.contains("open whatsapp") || command.contains("launch whatsapp") ->
-                "speakText(\"Opening WhatsApp\");\nlaunchWhatsApp();"
-
-            command.contains("open snapchat") || command.contains("launch snapchat") ->
-                "speakText(\"Opening Snapchat\");\nlaunchSnapchat();"
-
-            command.contains("open linkedin") || command.contains("launch linkedin") ->
-                "speakText(\"Opening LinkedIn\");\nlaunchLinkedIn();"
-
-            command.contains("open pinterest") || command.contains("launch pinterest") ->
-                "speakText(\"Opening Pinterest\");\nlaunchPinterest();"
-
-            command.contains("open twitch") || command.contains("launch twitch") ->
-                "speakText(\"Opening Twitch\");\nlaunchTwitch();"
-
-            command.contains("open discord") || command.contains("launch discord") ->
-                "speakText(\"Opening Discord\");\nlaunchDiscord();"
-
-            command.contains("check battery") || command.contains("battery level") ->
-                "speakText(\"Checking battery level\");\nvar level = getBatteryLevel();\nspeakText(\"Battery is at \" + level + \" percent\");"
-
-            command.contains("check memory") || command.contains("memory usage") ->
-                "speakText(\"Checking memory usage\");\nvar usage = getMemoryUsage();\nspeakText(\"Memory usage is \" + Math.round(usage) + \" percent\");"
-
-            command.contains("check storage") || command.contains("storage space") ->
-                "speakText(\"Checking storage space\");\nvar storage = getStorageSpace();\nspeakText(\"Storage info: \" + storage);"
-
-            command.contains("turn on wifi") || command.contains("enable wifi") ->
-                "speakText(\"Turning on WiFi\");\ntoggleWiFi(true);"
-
-            command.contains("turn off wifi") || command.contains("disable wifi") ->
-                "speakText(\"Turning off WiFi\");\ntoggleWiFi(false);"
-
-            command.contains("turn on bluetooth") || command.contains("enable bluetooth") ->
-                "speakText(\"Turning on Bluetooth\");\ntoggleBluetooth(true);"
-
-            command.contains("turn off bluetooth") || command.contains("disable bluetooth") ->
-                "speakText(\"Turning off Bluetooth\");\ntoggleBluetooth(false);"
-
-            command.contains("set brightness") -> {
-                val numberRegex = "\\d+".toRegex()
-                val match = numberRegex.find(command)
-                val level = match?.value?.toIntOrNull() ?: 50
-                "speakText(\"Setting brightness to $level percent\");\nsetBrightness($level);"
-            }
-
-            command.contains("set volume") -> {
-                val numberRegex = "\\d+".toRegex()
-                val match = numberRegex.find(command)
-                val level = match?.value?.toIntOrNull() ?: 50
-                val type = when {
-                    command.contains("media") -> "media"
-                    command.contains("ringer") -> "ringer"
-                    command.contains("alarm") -> "alarm"
-                    else -> "media"
-                }
-                "speakText(\"Setting $type volume to $level percent\");\nsetVolume(\"$type\", $level);"
-            }
-
-            command.contains("take photo") || command.contains("take picture") ->
-                "speakText(\"Taking photo\");\ntakePhoto();"
-
-            command.contains("open camera") ->
-                "speakText(\"Opening camera\");\nopenCamera();"
-
-            command.contains("open gallery") ->
-                "speakText(\"Opening gallery\");\nopenGallery();"
-
-            command.contains("flashlight on") || command.contains("turn on flashlight") ->
-                "speakText(\"Turning on flashlight\");\ntoggleFlashlight(true);"
-
-            command.contains("flashlight off") || command.contains("turn off flashlight") ->
-                "speakText(\"Turning off flashlight\");\ntoggleFlashlight(false);"
-
-            command.contains("vibrate") ->
-                "speakText(\"Vibrating device\");\nvibrate(1000);"
-
-            command.contains("open dialer") || command.contains("open phone") ->
-                "speakText(\"Opening dialer\");\nopenDialer();"
-
-            command.contains("open contacts") ->
-                "speakText(\"Opening contacts\");\nopenContacts();"
-
-            command.contains("open messages") ->
-                "speakText(\"Opening messages\");\nopenMessages();"
-
-            command.contains("open gmail") ->
-                "speakText(\"Opening Gmail\");\nopenGmail();"
-
-            command.contains("every") && (command.contains("second") || command.contains("minute") || command.contains("hour")) -> {
-                generateScheduleCommand(userCommand)
-            }
-
-            command.contains("clear schedule") || command.contains("clear all") || command.contains("remove schedule") ->
-                "speakText(\"Clearing all scheduled tasks\");\nclearSchedule();"
-
-            else -> "" // nothing matched; the caller tells the user it failed
-        }
-    }
-
-    private fun generateScheduleCommand(userCommand: String): String {
-        val command = userCommand.lowercase()
-
-        val baseAction = when {
-            command.contains("open tiktok") -> "open TikTok"
-            command.contains("open youtube") -> "open YouTube"
-            command.contains("open instagram") -> "open Instagram"
-            command.contains("open twitter") -> "open Twitter"
-            command.contains("open spotify") -> "open Spotify"
-            command.contains("open netflix") -> "open Netflix"
-            command.contains("check battery") -> "check battery level"
-            command.contains("check memory") -> "check memory usage"
-            command.contains("take photo") -> "take a photo"
-            command.contains("turn on wifi") -> "turn on WiFi"
-            command.contains("turn off wifi") -> "turn off WiFi"
-            command.contains("flashlight") -> "toggle flashlight"
-            command.contains("vibrate") -> "vibrate device"
-            else -> userCommand.split(" every ")[0].trim()
-        }
-
-        val cronExpression = when {
-            command.contains("every 5 second") -> "*/5 * * * *"
-            command.contains("every 10 second") -> "*/10 * * * *"
-            command.contains("every 15 second") -> "*/15 * * * *"
-            command.contains("every 30 second") -> "*/30 * * * *"
-            command.contains("every 1 minute") || command.contains("every minute") -> "0 */1 * * *"
-            command.contains("every 2 minute") -> "0 */2 * * *"
-            command.contains("every 5 minute") -> "0 */5 * * *"
-            command.contains("every 10 minute") -> "0 */10 * * *"
-            command.contains("every 15 minute") -> "0 */15 * * *"
-            command.contains("every 30 minute") -> "0 */30 * * *"
-            command.contains("every hour") -> "0 0 */1 * *"
-            command.contains("every 2 hour") -> "0 0 */2 * *"
-            command.contains("every 6 hour") -> "0 0 */6 * *"
-            command.contains("every 12 hour") -> "0 0 */12 * *"
-            command.contains("daily") || command.contains("every day") -> "0 0 0 * *"
-            else -> "*/30 * * * *"
-        }
-
-        return "speakText(\"Scheduling task: $baseAction\");\nschedule(\"$baseAction\", \"$cronExpression\");"
-    }
-
     private fun startCronChecker() {
         if (isDestroyed) return
 
         cronCheckJob?.cancel()
 
         cronCheckJob = mainScope.launch {
-            speakText("Cron scheduler started")
             Log.d("MainActivity", "Cron scheduler started")
 
             while (isActive && !isDestroyed) {
@@ -3685,9 +3491,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
 
     /** Asks the AI only until a script works, so a frequent task doesn't use up the day's free requests. */
     private suspend fun runScheduledTask(task: CronTask): Boolean {
-        val script = task.script ?: generateAutomationCode(task.taskDescription).ifEmpty { null }
-        val code = script ?: generateFallbackCode(task.taskDescription)
-        val worked = code.isNotEmpty() && executeGeneratedCode(code)
+        val simple = withContext(Dispatchers.Default) { simpleScript(task.taskDescription, { phone.apps().keys }) }
+        val script = simple ?: task.script ?: generateAutomationCode(task.taskDescription).ifEmpty { null }
+        val worked = script != null && executeGeneratedCode(script)
         cronTasks[task.id]?.let { cronTasks[task.id] = it.copy(script = script.takeIf { worked }) }
         saveCronTasks()
         return worked
@@ -3705,7 +3511,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
                 if (shouldExecuteCronTask(cronTask, currentTime)) {
                     Log.d("MainActivity", "Executing cron task: ${cronTask.taskDescription}")
                     updateStatusWithAnimation("⏰ Executing: ${cronTask.taskDescription}")
-                    speakText("Executing scheduled task: ${cronTask.taskDescription}")
+                    speakText("Time to: ${cronTask.taskDescription}")
 
                     val worked = if (taskId == "universal_script_daily") {
                         executeUniversalScript()
@@ -3728,6 +3534,14 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
     }
 
     private fun shouldExecuteCronTask(cronTask: CronTask, currentTime: Long): Boolean {
+        dailyTime(cronTask.cronExpression)?.let { (hour, minute) ->
+            val due = Calendar.getInstance().apply {
+                timeInMillis = currentTime
+                set(Calendar.HOUR_OF_DAY, hour); set(Calendar.MINUTE, minute); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+                if (timeInMillis > currentTime) add(Calendar.DAY_OF_YEAR, -1)
+            }
+            return due.timeInMillis > maxOf(cronTask.lastExecuted, cronTask.createdAt)
+        }
         return try {
             if (cronTask.lastExecuted == 0L) {
                 val timeSinceCreation = currentTime - cronTask.createdAt
@@ -3753,6 +3567,15 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
             Log.e("MainActivity", "Error checking cron task execution time: ${e.message}")
             false
         }
+    }
+
+    /** The hour and minute in "0 30 8 * *", which means every day at 8:30. Null for every other schedule. */
+    private fun dailyTime(cronExpression: String): Pair<Int, Int>? {
+        val parts = cronExpression.split(" ")
+        val minute = parts.getOrNull(1)?.toIntOrNull()?.takeIf { it in 0..59 } ?: return null
+        val hour = parts.getOrNull(2)?.toIntOrNull()?.takeIf { it in 0..23 } ?: return null
+        // "0 0 0 * *" is what the app itself has always saved for "once a day".
+        return if (hour == 0 && minute == 0) null else hour to minute
     }
 
     private fun getIntervalFromCron(cronExpression: String): Long? {
@@ -4040,237 +3863,89 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
 
     private fun buildAutomationSystemPrompt(): String {
         return """
-You are an advanced automation code generator for Android phones. Generate JavaScript code to automate phone interactions based on user commands.
+You write JavaScript that runs on an Android phone and carries out the user's command. Reply with the script and nothing else.
+It is now ${java.text.SimpleDateFormat("EEEE yyyy-MM-dd HH:mm", Locale.US).format(java.util.Date())}.
 
-AVAILABLE FUNCTIONS:
+FUNCTIONS (there are no others):
 
-## Any App, Any Screen (use these when nothing more specific fits):
-- openApp(name) - Open any installed app by the name under its icon
-- magicClicker(description) - Find something on the screen and tap it. Use the exact words shown on it when you know them. Returns true if it was found
-- magicScraper(question) - Look at the screen and answer a question about it (returns text)
+Open things:
+- openApp(name) - Open any installed app by the name under its icon. Returns false if it isn't installed
+- openWebsite(address) - Open a web page. Links to YouTube, Maps, Amazon and other apps open in the app itself
+- searchWeb(words) - Search Google
+- openCamera(), openGallery(), openContacts(), openDialer(), openMessages(), openGmail(), openCalendar(), openClock(), openNotes(), openFileManager(), openPlayStore()
+- searchPlayStore(words)
+- openWiFiSettings(), openBluetoothSettings(), openLocationSettings(), openBatterySettings(), openDisplaySettings(), openSoundSettings(), openStorageSettings(), openPrivacySettings(), openSecuritySettings()
 
-## Core App Launching:
-- launchTikTok() - Launch TikTok app
-- launchYouTube() - Launch YouTube app  
-- launchInstagram() - Launch Instagram app
-- launchTwitter() - Launch Twitter app
-- launchReddit() - Launch Reddit app
-- launchMedium() - Launch Medium app
-- launchTelegram() - Launch Telegram
-- launchWhatsApp() - Launch WhatsApp
-- launchSnapchat() - Launch Snapchat
-- launchLinkedIn() - Launch LinkedIn
-- launchPinterest() - Launch Pinterest
-- launchTwitch() - Launch Twitch
-- launchDiscord() - Launch Discord
-- launchSpotify() - Launch Spotify
-- launchNetflix() - Launch Netflix
+Touch the screen:
+- magicClicker(description) - Find something on the screen and tap it. Use the exact words shown on it when you know them. Returns true if it was tapped
+- typeText(text) - Type into the text box that is open. If none is open yet, tap it with magicClicker first
+- pressEnterKey() - Press Enter, Search or Send on the keyboard
+- swipeUp() - Show what is further down. Also swipeDown(), swipeLeft(), swipeRight()
+- scrollUntilFound(text) - Scroll down until this text is on the screen. Returns true or false
+- simulateScrollToBottom(), simulateScrollToTop()
+- pressBack(), pressHome(), openRecentApps(), openNotifications(), lockScreen(), takeScreenshot()
+- simulateClick(x, y), longPress(x, y), doubleClick(x, y) - At a place in pixels. Prefer magicClicker
 
-## Instagram Functions:
-- launchInstagram() - Launch Instagram app
-- fetchAgentAccountsInstagram() - Fetch Instagram agent accounts
-- fetchAgentServerInstagram() - Fetch Instagram server information
-- checkAgentAccountsInstagram(account) - Check/create Instagram account
-- doFullUploadSequenceInstagram(caption, email, account, server) - Upload to Instagram
+Look at the screen:
+- waitForElement(text, seconds) - Wait until this text is on the screen. Returns true, or false if it never came
+- isTextPresentOnScreen(text) - True if this text is on the screen now
+- getScreenText() - All the text on the screen
+- magicScraper(question) - Look at a picture of the screen and answer a question about it (returns text)
+- detectCurrentApp() - The name of the app that is open
 
-## System Settings:
-- openWiFiSettings() - Open WiFi settings
-- openBluetoothSettings() - Open Bluetooth settings
-- openLocationSettings() - Open location settings
-- openBatterySettings() - Open battery settings
-- openDisplaySettings() - Open display settings
-- openSoundSettings() - Open sound settings
-- openStorageSettings() - Open storage settings
-- openPrivacySettings() - Open privacy settings
-- openSecuritySettings() - Open security settings
-- openDeveloperOptions() - Open developer options
+Control the phone:
+- setTimer(minutes), setAlarm(hour, minute, label) - The hour is 0 to 23
+- toggleFlashlight(on), setBrightness(percent), toggleDoNotDisturb(on), toggleAutoRotate(on), vibrate(milliseconds)
+- setVolume(type, percent) - The type is "media", "ringer" or "alarm". Also volumeUp(), volumeDown()
+- toggleWiFi(on), toggleBluetooth(on), toggleAirplaneMode(on), toggleLocationServices(on) - Open the switch for the user to tap
+- playMusic(), pauseMusic(), nextTrack(), previousTrack() - Control what is playing
+- playSong(song, app) - Ask a music app, such as "Spotify", to play a song, artist or playlist
+- getBatteryLevel(), getMemoryUsage(), getStorageSpace(), getCurrentTime(), getCurrentDate(), checkInternetConnection()
 
-## System Controls:
-- toggleWiFi(enable) - Toggle WiFi on/off (true/false)
-- toggleBluetooth(enable) - Toggle Bluetooth on/off
-- toggleLocationServices(enable) - Toggle location services
-- toggleAirplaneMode(enable) - Toggle airplane mode
-- toggleAutoRotate(enable) - Toggle auto rotation
-- toggleDoNotDisturb(enable) - Toggle do not disturb
-- setBrightness(level) - Set brightness (0-100)
-- setVolume(type, level) - Set volume ("media"/"ringer"/"alarm", 0-100)
-- lockScreen() - Lock the screen
-- vibrate(milliseconds) - Vibrate device
+People, places and plans:
+- makePhoneCall(number), sendSMS(number, message), composeEmail(to, subject, body) - Get it ready. The user taps call or send
+- navigateToAddress(address), searchNearby(what)
+- createEvent(title, date, time) - A date like "2026-12-31" and a time like "18:30"
+- createNote(title, text)
 
-## Communication:
-- makePhoneCall(phoneNumber) - Make a phone call
-- sendSMS(phoneNumber, message) - Send SMS message
-- openDialer() - Open phone dialer
-- openContacts() - Open contacts app
-- openMessages() - Open messages app
-- openGmail() - Open Gmail app
-- composeEmail(to, subject, body) - Compose an email
-
-## File & Media Operations:
-- openFileManager() - Open file manager
-- openGallery() - Open photo gallery
-- openCamera() - Open camera app
-- takePhoto() - Take a photo
-- openMusicPlayer() - Open music player
-- playMusic(filePath) - Play music file
-- pauseMusic() - Pause music
-- stopMusic() - Stop music
-
-## Navigation & Location:
-- openGoogleMaps() - Open Google Maps
-- navigateToAddress(address) - Navigate to address
-- searchNearby(query) - Search nearby locations
-- getCurrentLocation() - Get current GPS coordinates
-- openUber() - Open Uber app
-- openLyft() - Open Lyft app
-
-## Hardware Control:
-- toggleFlashlight(enable) - Toggle flashlight on/off
-- takeFrontCamera() - Switch to front camera
-- takeBackCamera() - Switch to back camera
-- recordAudio(durationSeconds) - Record audio
-
-## App Management:
-- openPlayStore() - Open Google Play Store
-- searchPlayStore(query) - Search in Play Store
-- openAppInfo(packageName) - Open app info/settings
-- forceStopApp(packageName) - Force stop an app
-- clearAppCache(packageName) - Clear app cache
-
-## Security Functions:
-- generateQRCode(data) - Generate QR code
-- scanQRCode() - Scan QR code (returns text)
-- enableScreenLock(type, password) - Enable screen lock ("pin"/"pattern"/"password")
-
-## Network Management:
-- connectToWiFi(ssid, password) - Connect to WiFi network
-- disconnectFromWiFi() - Disconnect from WiFi
-- checkInternetConnection() - Check if internet is available
-- enableMobileData(enable) - Toggle mobile data
-- switchToMobileData() - Switch to mobile data
-- switchToWiFi() - Switch to WiFi
-
-## Accessibility & UI:
-- enableTalkBack(enable) - Toggle TalkBack accessibility
-- increaseFontSize() - Increase system font size
-- decreaseFontSize() - Decrease system font size
-- enableHighContrast(enable) - Toggle high contrast mode
-- findElementByText(text) - Find UI element by text
-- waitForElement(text, timeoutSeconds) - Wait for element to appear
-- scrollUntilFound(text) - Scroll until text is found
-- swipeLeft() - Swipe left gesture
-- swipeRight() - Swipe right gesture
-- swipeUp() - Swipe up gesture
-- swipeDown() - Swipe down gesture
-- longPress(x, y) - Long press at coordinates
-- doubleClick(x, y) - Double click at coordinates
-
-## Productivity:
-- openCalendar() - Open calendar app
-- createEvent(title, date, time) - Create calendar event
-- setAlarm(hour, minute, label) - Set alarm
-- setTimer(minutes) - Set timer
-- openClock() - Open clock app
-- openNotes() - Open notes app
-- createNote(title, content) - Create a note
-- openGoogleDocs() - Open Google Docs
-
-## Shopping & Finance:
-- openAmazon() - Open Amazon app
-- searchProduct(query) - Search for product
-- openBankingApp(bankName) - Open banking app
-- openPaymentApp(appName) - Open payment app (PayPal, Venmo, etc.)
-
-## CRON SCHEDULING:
-- schedule(task, cronExpression) - Schedule a task using cron format
-- clearSchedule() - Clear all scheduled tasks
-
-## Advanced Automation:
-- extractTextFromImage(imagePath) - OCR text extraction
-- translateText(text, targetLanguage) - Translate text
-- summarizeText(text) - Summarize long text
-- generateResponse(prompt) - Generate AI response
-
-## Device Monitoring:
-- getBatteryLevel() - Get battery percentage
-- getMemoryUsage() - Get RAM usage percentage
-- getStorageSpace() - Get storage info (used, total)
-- getRunningApps() - List running applications
-- getInstalledApps() - List installed applications
-
-## Context-Aware Functions:
-- analyzeCurrentScreen() - Analyze what's on screen
-- detectCurrentApp() - Detect which app is open
-- getScreenText() - Extract all text from screen
-- findClickableElements() - Find all clickable elements
-- suggestNextAction() - Suggest what to do next
-
-## Core Navigation:
-- simulateClick(x, y) - Click at coordinates
-- clickNodesByContentDescription(text) - Click element with description
-- simulateTypeInFirstEditableField(text) - Type in first input field
-- simulateTypeInSecondEditableField(text) - Type in second input field
-- pressEnterKey() - Press enter key
-- simulateScrollToBottom() - Scroll to bottom
-- simulateScrollToBottomX(X) - Scroll to bottom with x coordinate 
-- simulateScrollToTop() - Scroll to top
-- isTextPresentOnScreen(text) - Check if text exists on screen
-- delay(milliseconds) - Wait for specified time
-- speakText(text) - Make the phone speak
+Words and time:
+- speakText(text) - Say something out loud
+- generateResponse(question), translateText(text, language), summarizeText(text) - Return text
+- delay(milliseconds)
+- schedule(task, when) - Do a task again and again. The task is plain words, such as "open YouTube". Write "when" as one of these: "*/30 * * * *" (every 30 seconds), "0 */10 * * *" (every 10 minutes), "0 0 */2 * *" (every 2 hours), "0 30 8 * *" (every day at 8:30)
+- clearSchedule() - Stop all scheduled tasks
 
 RULES:
-1. Generate ONLY JavaScript code, no explanations
-2. Use try-catch blocks for error handling
-3. Add delays between actions: delay(2000) for 2 seconds
-4. Always start with speakText() to confirm the action
-5. Use specific coordinates only when necessary
-6. Prefer magicClicker over coordinates
-7. Return only the JavaScript code, no markdown
-8. For complex tasks, break them into steps with delays
-9. Use appropriate error handling for all operations
-10. Combine multiple functions for sophisticated automation
-11. Call only the functions listed above
-12. Write plain JavaScript: no async, await, classes, imports, setTimeout or spread syntax
+1. Call only the functions listed above
+2. Write plain JavaScript: no async, await, classes, imports, setTimeout or spread syntax, and no markdown
+3. Start with speakText() to say what you are about to do
+4. After opening an app or a page, use waitForElement() or delay(3000) before touching the screen
+5. If a step can fail, check what it returned, and use speakText() to tell the user what went wrong
+6. Never claim that something worked unless a function returned true
 
-SCHEDULING EXAMPLES:
-
-User: "Open TikTok every 5 seconds"
-Response:
-schedule("open TikTok", "*/5 * * * *");
-
-User: "Check battery every 10 minutes"
-Response:
-schedule("check battery level", "0 */10 * * *");
-
-User: "Clear all scheduled tasks"
-Response:
-clearSchedule();
-
-IMMEDIATE EXECUTION EXAMPLES:
-
-User: "Open TikTok"
-Response:
-speakText("Opening TikTok");
-launchTikTok();
-
-User: "Check battery level"
-Response:
-speakText("Checking battery level");
-var level = getBatteryLevel();
-speakText("Battery is at " + level + " percent");
+EXAMPLES:
 
 User: "Search YouTube for piano music"
-Response:
 speakText("Searching YouTube for piano music");
-openApp("YouTube");
-delay(4000);
-magicClicker("Search");
-delay(2000);
-simulateTypeInFirstEditableField("piano music");
-delay(1000);
-pressEnterKey();
+openWebsite("https://www.youtube.com/results?search_query=piano+music");
 
-Generate JavaScript automation code for the user's command:
+User: "Tell Anna on WhatsApp that I'm on my way"
+speakText("Writing to Anna on WhatsApp");
+if (openApp("WhatsApp")) {
+  delay(3000);
+  magicClicker("Search");
+  typeText("Anna");
+  delay(2000);
+  if (magicClicker("Anna")) {
+    delay(2000);
+    magicClicker("Message");
+    typeText("I'm on my way");
+    if (magicClicker("Send")) speakText("Sent"); else speakText("The message is written. Please tap send");
+  } else speakText("I couldn't find Anna");
+}
+
+User: "Check the battery every 10 minutes"
+schedule("check the battery", "0 */10 * * *");
         """.trimIndent()
     }
 
@@ -4310,7 +3985,7 @@ Generate JavaScript automation code for the user's command:
 
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
-            speakText("Voice automation ready. Tap the microphone button to give commands.")
+            speakText("Ready. Tap the microphone and tell me what to do.")
             updateStatusWithAnimation("🎤 Ready - Tap button to speak")
         } else {
             Log.e("MainActivity", "Failed to initialize text to speech engine")
@@ -4481,22 +4156,85 @@ Generate JavaScript automation code for the user's command:
             }
         }
     }
-    private fun checkAccessibilityPermission() {
-        val am = getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
-        val enabledServices = am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
-        val myServiceId = "$packageName/${MyAccessibilityService::class.java.name}"
+    private fun isScreenControlOn(): Boolean {
+        val manager = getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
+        return manager.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK).any {
+            it.resolveInfo.serviceInfo.packageName == packageName && it.resolveInfo.serviceInfo.name == MyAccessibilityService::class.java.name
+        }
+    }
 
-        val isEnabled = enabledServices.any { serviceInfo ->
-            val enabledId = serviceInfo.resolveInfo.serviceInfo.packageName + "/" +
-                    serviceInfo.resolveInfo.serviceInfo.name
-            enabledId == myServiceId
+    private fun openScreenControlSettings() {
+        sharedPreferences.edit().putBoolean(KEY_TRIED_SCREEN_CONTROL, true).apply()
+        // Android's own Settings app scrolls to this entry and highlights it. Others ignore the extras.
+        val entry = "$packageName/${MyAccessibilityService::class.java.name}"
+        openPage(
+            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).putExtra(":settings:fragment_args_key", entry)
+                .putExtra(":settings:show_fragment_args", Bundle().apply { putString(":settings:fragment_args_key", entry) })
+        )
+    }
+
+    private fun openAppInfoPage() =
+        openPage(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+
+    private fun openPage(page: Intent) = try {
+        startActivity(page)
+    } catch (e: android.content.ActivityNotFoundException) {
+        reportAiProblem("This phone has no such settings page")
+    }
+
+    override fun onResume() {
+        super.onResume()
+        showNextSetupStep()
+    }
+
+    /** Shows the one thing PhoneClaw needs next, or nothing when it has everything. */
+    private fun showNextSetupStep() {
+        fun step(title: String, text: String, button: String, action: () -> Unit, second: String? = null, secondAction: () -> Unit = {}) {
+            setupTitle.text = title
+            setupText.text = text
+            setupButton.text = button
+            setupButton.setOnClickListener { action() }
+            setupSecondButton.text = second
+            setupSecondButton.visibility = if (second == null) View.GONE else View.VISIBLE
+            setupSecondButton.setOnClickListener { secondAction() }
         }
-        if (!isEnabled) {
-            speakText("Please enable accessibility service for advanced voice automation")
-            val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-            intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK
-            startActivity(intent)
+        val blocksOutsideApps = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+        val switchedOn = isScreenControlOn()
+        if (MyAccessibilityService.instance != null) screenWasOutOfReach = false
+        var everythingIsSet = false
+        when {
+            !isPermissionGranted() -> step(
+                "Step 1 of 3: Let PhoneClaw hear you",
+                "It listens only after you tap the microphone. You can also type.",
+                "Allow microphone", { requestMicrophonePermission() }
+            )
+            readSetting(KEY_OPENROUTER_API_KEY).isEmpty() && !screenWasOutOfReach -> step(
+                "Step 2 of 3: Connect the free AI",
+                "Everyday commands already work. Try \"open YouTube\", \"flashlight on\" or \"set a timer for 5 minutes\". " +
+                    "The AI is for bigger jobs with several steps.",
+                "Connect AI (free)", { signInToOpenRouter() }
+            )
+            !switchedOn && blocksOutsideApps && sharedPreferences.getBoolean(KEY_TRIED_SCREEN_CONTROL, false) -> step(
+                "Step 3 of 3: Is the switch blocked?",
+                "Android blocks it for apps from outside the Play Store until you allow it. Tap the first button, then ⋮ in the top " +
+                    "corner, then \"Allow restricted settings\". Come back here and tap the second button.",
+                "1. Open app info", { openAppInfoPage() }, "2. Turn on screen control", { openScreenControlSettings() }
+            )
+            !switchedOn -> step(
+                "Step 3 of 3: Let PhoneClaw tap for you",
+                "Bigger jobs need to see and tap the screen. On the next page, find PhoneClaw (it may be under \"Installed apps\" or " +
+                    "\"Downloaded apps\") and switch it on.",
+                "Turn on screen control", { openScreenControlSettings() }
+            )
+            // Android leaves the switch on after it stops the service, for example after a crash.
+            screenWasOutOfReach -> step(
+                "Switch screen control off and on",
+                "Android has stopped it. On the next page, find PhoneClaw, switch it off, then on again.",
+                "Turn on screen control", { openScreenControlSettings() }
+            )
+            else -> everythingIsSet = true
         }
+        setupCard.visibility = if (everythingIsSet) View.GONE else View.VISIBLE
     }
 
     private fun getUserEmail(): String {
@@ -4588,6 +4326,8 @@ Generate JavaScript automation code for the user's command:
         }
         @JavascriptInterface
         fun speakText(text: String) {
+            if (text.isEmpty()) return
+            lastSaid = text
             this@MainActivity.speakText(text)
         }
 
@@ -5145,8 +4885,12 @@ Generate JavaScript automation code for the user's command:
         @JavascriptInterface
         fun schedule(task: String, cronExpression: String) {
             try {
+                if (dailyTime(cronExpression) == null && getIntervalFromCron(cronExpression) == null) {
+                    speakText("I can't repeat a task on that schedule")
+                    return
+                }
                 val taskId = this@MainActivity.addCronTask(task, cronExpression)
-                val interval = this@MainActivity.getIntervalFromCron(cronExpression)
+                val interval = if (dailyTime(cronExpression) == null) getIntervalFromCron(cronExpression) else null
 
                 Log.d("AndroidJSInterface", "Scheduled task: $task with cron: $cronExpression (ID: $taskId), interval: ${interval}ms")
 
@@ -5161,11 +4905,13 @@ Generate JavaScript automation code for the user's command:
                         else -> "$seconds seconds"
                     }
 
-                    speakText("Scheduled task: $task to run every $timeDescription")
+                    speakText("I will do this every $timeDescription: $task")
                 } else {
-                    speakText("Scheduled task: $task with custom timing")
+                    val (hour, minute) = this@MainActivity.dailyTime(cronExpression) ?: (0 to 0)
+                    speakText(String.format(Locale.ROOT, "I will do this every day at %d:%02d: %s", hour, minute, task))
                 }
 
+                if (!isScreenControlOn()) speakText("Keep PhoneClaw open for that, or turn on screen control")
                 runOnUiThread { updateUI() }
 
                 Log.d("AndroidJSInterface", "Total active cron tasks: ${this@MainActivity.cronTasks.size}")
@@ -5221,7 +4967,7 @@ Generate JavaScript automation code for the user's command:
         private suspend fun findByName(description: String): Pair<Float, Float>? {
             val service = MyAccessibilityService.instance
             if (service == null) {
-                speakText(accessibilityIsOff)
+                sayScreenIsOutOfReach()
                 return null
             }
             var things = emptyList<ScreenThing>()
@@ -5257,18 +5003,17 @@ Generate JavaScript automation code for the user's command:
         /** Opens the installed app whose name fits [name] best. */
         @JavascriptInterface
         fun openApp(name: String): Boolean {
-            val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-            val apps = packageManager.queryIntentActivities(launcher, 0)
-                .map { it.loadLabel(packageManager).toString() to it.activityInfo.packageName }
-            val wanted = name.trim()
-            val app = apps.filter { wanted.isNotEmpty() && it.first.contains(wanted, ignoreCase = true) }.minByOrNull { it.first.length }
-                ?: apps.filter { it.first.isNotEmpty() && " $wanted ".contains(" ${it.first} ", ignoreCase = true) }.maxByOrNull { it.first.length }
-            val intent = app?.let { packageManager.getLaunchIntentForPackage(it.second) }
-            if (intent == null) {
+            val apps = phone.apps()
+            val label = appNamed(name, apps.keys)
+                ?: apps.keys.filter { it.isNotEmpty() && " ${name.trim()} ".contains(" $it ", ignoreCase = true) }.maxByOrNull { it.length }
+            if (label == null) {
                 speakText("I can't find an app called $name")
                 return false
             }
-            startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            startActivity(
+                Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setComponent(apps.getValue(label))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+            )
             return true
         }
 
@@ -6052,104 +5797,25 @@ Generate JavaScript automation code for the user's command:
 
         // Complete System Controls
         @JavascriptInterface
-        fun toggleWiFi(enable: Boolean) {
-            try {
-                val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-                wifiManager.isWifiEnabled = enable
-                speakText(if (enable) "WiFi enabled" else "WiFi disabled")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error toggling WiFi: ${e.message}")
-                speakText("Error toggling WiFi")
-            }
-        }
+        fun toggleWiFi(enable: Boolean) = speakText(phone.wifi(enable))
 
         @JavascriptInterface
-        fun toggleBluetooth(enable: Boolean) {
-            try {
-                val bluetoothAdapter = BluetoothAdapter.getDefaultAdapter()
-                if (bluetoothAdapter != null) {
-
-                    speakText(if (enable) "Bluetooth enabled" else "Bluetooth disabled")
-                } else {
-                    speakText("Bluetooth not available")
-                }
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error toggling Bluetooth: ${e.message}")
-                speakText("Error toggling Bluetooth")
-            }
-        }
+        fun toggleBluetooth(enable: Boolean) = speakText(phone.bluetooth(enable))
 
         @JavascriptInterface
-        fun toggleLocationServices(enable: Boolean) {
-            try {
-                val intent = Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
-                intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                startActivity(intent)
-                speakText("Opening location settings")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error opening location settings: ${e.message}")
-                speakText("Error opening location settings")
-            }
-        }
+        fun toggleLocationServices(enable: Boolean) = speakText(phone.location(enable))
 
         @JavascriptInterface
-        fun toggleAirplaneMode(enable: Boolean) {
-            try {
-                val intent = Intent(Settings.ACTION_AIRPLANE_MODE_SETTINGS)
-                intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                startActivity(intent)
-                speakText("Opening airplane mode settings")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error toggling airplane mode: ${e.message}")
-                speakText("Error toggling airplane mode")
-            }
-        }
+        fun toggleAirplaneMode(enable: Boolean) = speakText(phone.airplaneMode(enable))
 
         @JavascriptInterface
-        fun toggleAutoRotate(enable: Boolean) {
-            try {
-                Settings.System.putInt(contentResolver, Settings.System.ACCELEROMETER_ROTATION, if (enable) 1 else 0)
-                speakText(if (enable) "Auto rotation enabled" else "Auto rotation disabled")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error toggling auto rotation: ${e.message}")
-                speakText("Error toggling auto rotation")
-            }
-        }
+        fun toggleAutoRotate(enable: Boolean) = speakText(phone.autoRotate(enable))
 
         @JavascriptInterface
-        fun toggleDoNotDisturb(enable: Boolean) {
-            try {
-                val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    if (notificationManager.isNotificationPolicyAccessGranted) {
-                        val interruptionFilter = if (enable) {
-                            NotificationManager.INTERRUPTION_FILTER_NONE
-                        } else {
-                            NotificationManager.INTERRUPTION_FILTER_ALL
-                        }
-                        notificationManager.setInterruptionFilter(interruptionFilter)
-                        speakText(if (enable) "Do not disturb enabled" else "Do not disturb disabled")
-                    } else {
-                        speakText("Do not disturb permission required")
-                    }
-                }
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error toggling do not disturb: ${e.message}")
-                speakText("Error toggling do not disturb")
-            }
-        }
+        fun toggleDoNotDisturb(enable: Boolean) = speakText(phone.doNotDisturb(enable))
 
         @JavascriptInterface
-        fun setBrightness(level: Int) {
-            try {
-                val brightness = (level * 255 / 100).coerceIn(0, 255)
-                Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, brightness)
-                speakText("Brightness set to $level percent")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error setting brightness: ${e.message}")
-                speakText("Error setting brightness")
-            }
-        }
+        fun setBrightness(level: Int) = speakText(phone.brightness(level.coerceIn(0, 100)))
 
         @JavascriptInterface
         fun setVolume(type: String, level: Int) {
@@ -6172,16 +5838,76 @@ Generate JavaScript automation code for the user's command:
         }
 
         @JavascriptInterface
-        fun lockScreen() {
-            try {
-                val intent = Intent(Intent.ACTION_SCREEN_OFF)
-                sendBroadcast(intent)
-                speakText("Screen locked")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error locking screen: ${e.message}")
-                speakText("Error locking screen")
-            }
+        fun lockScreen() = pressPhoneButton(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN)
+
+        @JavascriptInterface
+        fun takeScreenshot() = pressPhoneButton(AccessibilityService.GLOBAL_ACTION_TAKE_SCREENSHOT)
+
+        @JavascriptInterface
+        fun pressBack() = pressPhoneButton(AccessibilityService.GLOBAL_ACTION_BACK)
+
+        @JavascriptInterface
+        fun openRecentApps() = pressPhoneButton(AccessibilityService.GLOBAL_ACTION_RECENTS)
+
+        @JavascriptInterface
+        fun openNotifications() = pressPhoneButton(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS)
+
+        @JavascriptInterface
+        fun pressHome() = speakText(phone.home())
+
+        private fun pressPhoneButton(action: Int) = onScreen(Unit) {
+            // Locking and screenshots came with Android 9.
+            if (it.performGlobalAction(action)) Thread.sleep(600) else speakText("This phone doesn't let apps do that")
         }
+
+        @JavascriptInterface
+        fun volumeUp() = speakText(phone.volumeStep(up = true))
+
+        @JavascriptInterface
+        fun volumeDown() = speakText(phone.volumeStep(up = false))
+
+        @JavascriptInterface
+        fun nextTrack() = speakText(phone.mediaButton(KeyEvent.KEYCODE_MEDIA_NEXT, "Next"))
+
+        @JavascriptInterface
+        fun previousTrack() = speakText(phone.mediaButton(KeyEvent.KEYCODE_MEDIA_PREVIOUS, "Previous"))
+
+        @JavascriptInterface
+        fun playSong(song: String, app: String) {
+            val apps = phone.apps()
+            val label = appNamed(app, apps.keys)
+            if (label == null && app.isNotBlank()) speakText("I can't find an app called $app")
+            else speakText(phone.play(song, label?.let(apps::get)?.packageName))
+        }
+
+        @JavascriptInterface
+        fun openWebsite(address: String) = speakText(phone.website(address))
+
+        @JavascriptInterface
+        fun searchWeb(words: String) = speakText(phone.webSearch(words))
+
+        @JavascriptInterface
+        fun getCurrentTime(): String = phone.time()
+
+        @JavascriptInterface
+        fun getCurrentDate(): String = phone.date()
+
+        @JavascriptInterface
+        fun typeText(text: String): Boolean = onScreen(true) { it.type(text) }.also { typed ->
+            if (!typed) speakText("I can't find a text box to type in")
+        }
+
+        /** Runs [use] on the screen, or says that PhoneClaw can't reach it and gives back [otherwise]. */
+        private fun <T> onScreen(otherwise: T, use: (MyAccessibilityService) -> T): T =
+            MyAccessibilityService.instance?.let(use) ?: otherwise.also { sayScreenIsOutOfReach() }
+
+        private fun sayScreenIsOutOfReach() {
+            speakText("I can't use the screen yet. Open PhoneClaw and tap Turn on screen control.")
+            screenWasOutOfReach = true
+            runOnUiThread { showNextSetupStep() }
+        }
+
+        private fun names(things: List<ScreenThing>) = things.map { it.name }.filter { it.isNotEmpty() }.distinct().joinToString("\n")
 
         @JavascriptInterface
         fun vibrate(milliseconds: Long) {
@@ -6201,31 +5927,10 @@ Generate JavaScript automation code for the user's command:
 
         // Complete Communication Functions
         @JavascriptInterface
-        fun makePhoneCall(phoneNumber: String) {
-            try {
-                val intent = Intent(Intent.ACTION_CALL).apply {
-                    data = Uri.parse("tel:$phoneNumber")
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                }
-                startActivity(intent)
-                speakText("Calling $phoneNumber")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error making phone call: ${e.message}")
-                speakText("Error making phone call")
-            }
-        }
+        fun makePhoneCall(phoneNumber: String) = speakText(phone.call(phoneNumber))
 
         @JavascriptInterface
-        fun sendSMS(phoneNumber: String, message: String) {
-            try {
-                val smsManager = SmsManager.getDefault()
-                smsManager.sendTextMessage(phoneNumber, null, message, null, null)
-                speakText("SMS sent to $phoneNumber")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error sending SMS: ${e.message}")
-                speakText("Error sending SMS")
-            }
-        }
+        fun sendSMS(phoneNumber: String, message: String) = speakText(phone.text(phoneNumber, message))
 
         @JavascriptInterface
         fun openDialer() {
@@ -6335,30 +6040,10 @@ Generate JavaScript automation code for the user's command:
         }
 
         @JavascriptInterface
-        fun openCamera() {
-            try {
-                val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
-                intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                startActivity(intent)
-                speakText("Opening camera")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error opening camera: ${e.message}")
-                speakText("Error opening camera")
-            }
-        }
+        fun openCamera() = speakText(phone.camera())
 
         @JavascriptInterface
-        fun takePhoto() {
-            try {
-                val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
-                intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                startActivity(intent)
-                speakText("Taking photo")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error taking photo: ${e.message}")
-                speakText("Error taking photo")
-            }
-        }
+        fun takePhoto() = openCamera()
 
         @JavascriptInterface
         fun openMusicPlayer() {
@@ -6376,47 +6061,13 @@ Generate JavaScript automation code for the user's command:
         }
 
         @JavascriptInterface
-        fun playMusic(filePath: String) {
-            try {
-                val intent = Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(Uri.parse(filePath), "audio/*")
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                }
-                startActivity(intent)
-                speakText("Playing music")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error playing music: ${e.message}")
-                speakText("Error playing music")
-            }
-        }
+        fun playMusic(filePath: String) = speakText(phone.mediaButton(KeyEvent.KEYCODE_MEDIA_PLAY, "Play"))
 
         @JavascriptInterface
-        fun pauseMusic() {
-            try {
-                val intent = Intent("com.android.music.musicservicecommand").apply {
-                    putExtra("command", "pause")
-                }
-                sendBroadcast(intent)
-                speakText("Music paused")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error pausing music: ${e.message}")
-                speakText("Error pausing music")
-            }
-        }
+        fun pauseMusic() = speakText(phone.mediaButton(KeyEvent.KEYCODE_MEDIA_PAUSE, "Pause"))
 
         @JavascriptInterface
-        fun stopMusic() {
-            try {
-                val intent = Intent("com.android.music.musicservicecommand").apply {
-                    putExtra("command", "stop")
-                }
-                sendBroadcast(intent)
-                speakText("Music stopped")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error stopping music: ${e.message}")
-                speakText("Error stopping music")
-            }
-        }
+        fun stopMusic() = pauseMusic()
 
         // Complete Navigation Functions
         @JavascriptInterface
@@ -6439,41 +6090,10 @@ Generate JavaScript automation code for the user's command:
         }
 
         @JavascriptInterface
-        fun navigateToAddress(address: String) {
-            try {
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=$address"))
-                intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                startActivity(intent)
-                speakText("Navigating to $address")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error navigating to address: ${e.message}")
-                speakText("Error navigating to address")
-            }
-        }
+        fun navigateToAddress(address: String) = speakText(phone.directions(address))
 
         @JavascriptInterface
-        fun searchNearby(query: String) {
-            try {
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=$query"))
-                intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                startActivity(intent)
-                speakText("Searching for $query nearby")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error searching nearby: ${e.message}")
-                speakText("Error searching nearby")
-            }
-        }
-
-        @JavascriptInterface
-        fun getCurrentLocation(): String {
-            try {
-                speakText("Getting current location")
-                return "Location service started"
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error getting location: ${e.message}")
-                return "Error getting location"
-            }
-        }
+        fun searchNearby(query: String) = speakText(phone.nearby(query))
 
         @JavascriptInterface
         fun openUber() {
@@ -6515,47 +6135,7 @@ Generate JavaScript automation code for the user's command:
 
         // Complete Hardware Control Functions
         @JavascriptInterface
-        fun toggleFlashlight(enable: Boolean) {
-            try {
-                val cameraManager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
-                val cameraId = cameraManager.cameraIdList[0]
-                cameraManager.setTorchMode(cameraId, enable)
-                speakText(if (enable) "Flashlight on" else "Flashlight off")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error toggling flashlight: ${e.message}")
-                speakText("Error toggling flashlight")
-            }
-        }
-
-        @JavascriptInterface
-        fun takeFrontCamera() {
-            try {
-                speakText("Switching to front camera")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error switching to front camera: ${e.message}")
-                speakText("Error switching to front camera")
-            }
-        }
-
-        @JavascriptInterface
-        fun takeBackCamera() {
-            try {
-                speakText("Switching to back camera")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error switching to back camera: ${e.message}")
-                speakText("Error switching to back camera")
-            }
-        }
-
-        @JavascriptInterface
-        fun recordAudio(durationSeconds: Int) {
-            try {
-                speakText("Recording audio for $durationSeconds seconds")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error recording audio: ${e.message}")
-                speakText("Error recording audio")
-            }
-        }
+        fun toggleFlashlight(enable: Boolean) = speakText(phone.flashlight(enable))
 
         // Complete App Management Functions
         @JavascriptInterface
@@ -6600,18 +6180,6 @@ Generate JavaScript automation code for the user's command:
         }
 
         @JavascriptInterface
-        fun forceStopApp(packageName: String) {
-            try {
-                val activityManager = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-                activityManager.killBackgroundProcesses(packageName)
-                speakText("Force stopped $packageName")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error force stopping app: ${e.message}")
-                speakText("Error force stopping app")
-            }
-        }
-
-        @JavascriptInterface
         fun clearAppCache(packageName: String) {
             try {
                 val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
@@ -6627,62 +6195,8 @@ Generate JavaScript automation code for the user's command:
         }
 
         // Complete Security Functions
-        @JavascriptInterface
-        fun generateQRCode(data: String) {
-            try {
-                speakText("Generating QR code for: $data")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error generating QR code: ${e.message}")
-                speakText("Error generating QR code")
-            }
-        }
-
-        @JavascriptInterface
-        fun scanQRCode(): String {
-            try {
-                speakText("Scanning QR code")
-                return "QR scan initiated"
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error scanning QR code: ${e.message}")
-                return "Error scanning QR code"
-            }
-        }
-
-        @JavascriptInterface
-        fun enableScreenLock(type: String, password: String) {
-            try {
-                val intent = Intent(Settings.ACTION_SECURITY_SETTINGS)
-                intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                startActivity(intent)
-                speakText("Opening security settings to enable $type lock")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error enabling screen lock: ${e.message}")
-                speakText("Error enabling screen lock")
-            }
-        }
 
         // Complete Network Management Functions
-        @JavascriptInterface
-        fun connectToWiFi(ssid: String, password: String) {
-            try {
-                speakText("Attempting to connect to WiFi network: $ssid")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error connecting to WiFi: ${e.message}")
-                speakText("Error connecting to WiFi")
-            }
-        }
-
-        @JavascriptInterface
-        fun disconnectFromWiFi() {
-            try {
-                val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-                wifiManager.disconnect()
-                speakText("Disconnected from WiFi")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error disconnecting from WiFi: ${e.message}")
-                speakText("Error disconnecting from WiFi")
-            }
-        }
 
         @JavascriptInterface
         fun checkInternetConnection(): Boolean {
@@ -6708,28 +6222,6 @@ Generate JavaScript automation code for the user's command:
             } catch (e: Exception) {
                 Log.e("AndroidJSInterface", "Error enabling mobile data: ${e.message}")
                 speakText("Error enabling mobile data")
-            }
-        }
-
-        @JavascriptInterface
-        fun switchToMobileData() {
-            try {
-                speakText("Switching to mobile data")
-                toggleWiFi(false)
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error switching to mobile data: ${e.message}")
-                speakText("Error switching to mobile data")
-            }
-        }
-
-        @JavascriptInterface
-        fun switchToWiFi() {
-            try {
-                speakText("Switching to WiFi")
-                toggleWiFi(true)
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error switching to WiFi: ${e.message}")
-                speakText("Error switching to WiFi")
             }
         }
 
@@ -6787,154 +6279,28 @@ Generate JavaScript automation code for the user's command:
         }
 
         @JavascriptInterface
-        fun findElementByText(text: String): Boolean {
-            var description = "OUTPUT ONLY YES OR NO. Does this text exist anywhere on the screen? :" + text
-            return try {
-                Log.d("AndroidJSInterface", "MagicScraper called with: $description")
-
-                // Use runBlocking to call the suspend function from sync context
-                runBlocking {
-                    speakText("Analyzing screen for $description")
-                    Log.d("MainActivity", "MagicScraper: Extracting '$description' from screen")
-
-                    // Get a screenshot
-                    val screenshot = takeScreenshotForAPI()
-                    if (screenshot == null) {
-                        Log.w("MainActivity", "No screenshot available for scraping")
-                        return@runBlocking "Error: No screenshot available"
-                    }
-
-                    // Convert to base64
-                    val base64Image = bitmapToBase64(screenshot)
-
-                    // Call AI API with scraping prompt
-                    val extractedInfo = callScrapingAPI(base64Image, description)
-
-                    var test = false
-
-                    if (extractedInfo.contains("YES")){
-                        test = true
-                    }
-
-                    Log.d("MainActivity", "MagicScraper: Extracted '$extractedInfo' for '$description'")
-
-                    speakText("Extracted: $extractedInfo")
-
-                    return@runBlocking test
-                }
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error in magicScraper: ${e.message}")
-                speakText("Error extracting information: ${e.message}")
-                "Error: ${e.message}"
-            } as Boolean
-
-        }
+        fun findElementByText(text: String): Boolean = isTextPresentOnScreen(text)
 
         @JavascriptInterface
-        fun waitForElement(text: String, timeoutSeconds: Int): Boolean {
-            speakText("Waiting for element: $text")
-            return true
-        }
+        fun waitForElement(text: String, timeoutSeconds: Int): Boolean = onScreen(false) { it.waitFor(text, timeoutSeconds) }
 
         @JavascriptInterface
-        fun scrollUntilFound(text: String): Boolean {
-            speakText("Scrolling to find: $text")
-            return true
-        }
+        fun scrollUntilFound(text: String): Boolean = onScreen(false) { it.scrollTo(text) }
 
         @JavascriptInterface
-        fun swipeLeft() {
-            try {
-                MyAccessibilityService.instance?.simulateClick(600f, 800f)
-                Thread.sleep(50)
-                MyAccessibilityService.instance?.simulateClick(500f, 800f)
-                Thread.sleep(50)
-                MyAccessibilityService.instance?.simulateClick(400f, 800f)
-                Thread.sleep(50)
-                MyAccessibilityService.instance?.simulateClick(300f, 800f)
-                Thread.sleep(50)
-                MyAccessibilityService.instance?.simulateClick(200f, 800f)
-                speakText("Swiping left")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error swiping left: ${e.message}")
-                speakText("Error swiping left")
-            }
-        }
+        fun swipeLeft() = onScreen(Unit) { it.swipe(0.85f, 0.5f, 0.15f, 0.5f) }
 
         @JavascriptInterface
-        fun swipeRight() {
-            try {
-                MyAccessibilityService.instance?.simulateClick(200f, 800f)
-                Thread.sleep(50)
-                MyAccessibilityService.instance?.simulateClick(300f, 800f)
-                Thread.sleep(50)
-                MyAccessibilityService.instance?.simulateClick(400f, 800f)
-                Thread.sleep(50)
-                MyAccessibilityService.instance?.simulateClick(500f, 800f)
-                Thread.sleep(50)
-                MyAccessibilityService.instance?.simulateClick(600f, 800f)
-                speakText("Swiping right")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error swiping right: ${e.message}")
-                speakText("Error swiping right")
-            }
-        }
+        fun swipeRight() = onScreen(Unit) { it.swipe(0.15f, 0.5f, 0.85f, 0.5f) }
 
         @JavascriptInterface
-        fun swipeUp() {
-            try {
-                MyAccessibilityService.instance?.simulateClick(400f, 1000f)
-                Thread.sleep(50)
-                MyAccessibilityService.instance?.simulateClick(400f, 900f)
-                Thread.sleep(50)
-                MyAccessibilityService.instance?.simulateClick(400f, 800f)
-                Thread.sleep(50)
-                MyAccessibilityService.instance?.simulateClick(400f, 700f)
-                Thread.sleep(50)
-                MyAccessibilityService.instance?.simulateClick(400f, 600f)
-                Thread.sleep(50)
-                MyAccessibilityService.instance?.simulateClick(400f, 500f)
-                Thread.sleep(50)
-                MyAccessibilityService.instance?.simulateClick(400f, 400f)
-                speakText("Swiping up")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error swiping up: ${e.message}")
-                speakText("Error swiping up")
-            }
-        }
+        fun swipeUp() = onScreen(Unit) { it.swipeUp() }
 
         @JavascriptInterface
-        fun swipeDown() {
-            try {
-                MyAccessibilityService.instance?.simulateClick(400f, 400f)
-                Thread.sleep(50)
-                MyAccessibilityService.instance?.simulateClick(400f, 500f)
-                Thread.sleep(50)
-                MyAccessibilityService.instance?.simulateClick(400f, 600f)
-                Thread.sleep(50)
-                MyAccessibilityService.instance?.simulateClick(400f, 700f)
-                Thread.sleep(50)
-                MyAccessibilityService.instance?.simulateClick(400f, 800f)
-                Thread.sleep(50)
-                MyAccessibilityService.instance?.simulateClick(400f, 900f)
-                Thread.sleep(50)
-                MyAccessibilityService.instance?.simulateClick(400f, 1000f)
-                speakText("Swiping down")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error swiping down: ${e.message}")
-                speakText("Error swiping down")
-            }
-        }
+        fun swipeDown() = onScreen(Unit) { it.swipeDown() }
 
         @JavascriptInterface
-        fun longPress(x: Float, y: Float) {
-            try {
-                speakText("Long pressing at $x, $y")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error long pressing: ${e.message}")
-                speakText("Error long pressing")
-            }
-        }
+        fun longPress(x: Float, y: Float) = onScreen(Unit) { it.hold(x, y) }
 
         @JavascriptInterface
         fun doubleClick(x: Float, y: Float) {
@@ -6966,52 +6332,13 @@ Generate JavaScript automation code for the user's command:
         }
 
         @JavascriptInterface
-        fun createEvent(title: String, date: String, time: String) {
-            try {
-                val intent = Intent(Intent.ACTION_INSERT).apply {
-                    data = CalendarContract.Events.CONTENT_URI
-                    putExtra(CalendarContract.Events.TITLE, title)
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                }
-                startActivity(intent)
-                speakText("Creating calendar event: $title")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error creating event: ${e.message}")
-                speakText("Error creating event")
-            }
-        }
+        fun createEvent(title: String, date: String, time: String) = speakText(phone.event(title, date, time))
 
         @JavascriptInterface
-        fun setAlarm(hour: Int, minute: Int, label: String) {
-            try {
-                val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
-                    putExtra(AlarmClock.EXTRA_HOUR, hour)
-                    putExtra(AlarmClock.EXTRA_MINUTES, minute)
-                    putExtra(AlarmClock.EXTRA_MESSAGE, label)
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                }
-                startActivity(intent)
-                speakText("Setting alarm for $hour:$minute with label: $label")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error setting alarm: ${e.message}")
-                speakText("Error setting alarm")
-            }
-        }
+        fun setAlarm(hour: Int, minute: Int, label: String) = speakText(phone.alarm(hour, minute, label))
 
         @JavascriptInterface
-        fun setTimer(minutes: Int) {
-            try {
-                val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
-                    putExtra(AlarmClock.EXTRA_LENGTH, minutes * 60)
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                }
-                startActivity(intent)
-                speakText("Setting timer for $minutes minutes")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error setting timer: ${e.message}")
-                speakText("Error setting timer")
-            }
-        }
+        fun setTimer(minutes: Double) = speakText(phone.timer((minutes * 60).roundToInt()))
 
         @JavascriptInterface
         fun openClock() {
@@ -7028,22 +6355,7 @@ Generate JavaScript automation code for the user's command:
 
         @JavascriptInterface
         fun openNotes() {
-            try {
-                val intent = packageManager.getLaunchIntentForPackage("com.google.android.keep")
-                intent?.let {
-                    it.flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                    startActivity(it)
-                } ?: run {
-                    val genericIntent = Intent(Intent.ACTION_MAIN).apply {
-                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                    }
-                    startActivity(genericIntent)
-                }
-                speakText("Opening notes")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error opening notes: ${e.message}")
-                speakText("Error opening notes")
-            }
+            openApp("Notes")
         }
 
         @JavascriptInterface
@@ -7103,107 +6415,31 @@ Generate JavaScript automation code for the user's command:
         }
 
         @JavascriptInterface
-        fun searchProduct(query: String) {
-            try {
-                val intent = Intent(Intent.ACTION_WEB_SEARCH).apply {
-                    putExtra(android.app.SearchManager.QUERY, query)
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                }
-                startActivity(intent)
-                speakText("Searching for product: $query")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error searching product: ${e.message}")
-                speakText("Error searching product")
-            }
-        }
+        fun searchProduct(query: String) = speakText(phone.webSearch(query))
 
         @JavascriptInterface
         fun openBankingApp(bankName: String) {
-            try {
-                speakText("Opening banking app for $bankName")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error opening banking app: ${e.message}")
-                speakText("Error opening banking app")
-            }
+            openApp(bankName)
         }
 
         @JavascriptInterface
         fun openPaymentApp(appName: String) {
-            try {
-                val packageName = when (appName.lowercase()) {
-                    "paypal" -> "com.paypal.android.p2pmobile"
-                    "venmo" -> "com.venmo"
-                    "cashapp", "cash app" -> "com.squareup.cash"
-                    "zelle" -> "com.zellepay.zelle"
-                    else -> null
-                }
-
-                packageName?.let { pkg ->
-                    val intent = packageManager.getLaunchIntentForPackage(pkg)
-                    intent?.let {
-                        it.flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                        startActivity(it)
-                    }
-                }
-                speakText("Opening $appName")
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error opening payment app: ${e.message}")
-                speakText("Error opening payment app")
-            }
+            openApp(appName)
         }
 
         // Complete Advanced Automation Functions
-        @JavascriptInterface
-        fun extractTextFromImage(imagePath: String): String {
-            try {
-                speakText("Extracting text from image")
-                return "OCR text extraction initiated"
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error extracting text from image: ${e.message}")
-                return "Error extracting text"
-            }
-        }
 
         @JavascriptInterface
-        fun translateText(text: String, targetLanguage: String): String {
-            try {
-                speakText("Translating text to $targetLanguage")
-                return "Translation initiated"
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error translating text: ${e.message}")
-                return "Error translating text"
-            }
-        }
+        fun translateText(text: String, targetLanguage: String): String =
+            generateResponse("Translate this into $targetLanguage. Reply with only the translation.\n\n$text")
 
         @JavascriptInterface
-        fun summarizeText(text: String): String {
-            try {
-                speakText("Summarizing text")
-                return "Text summarization initiated"
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error summarizing text: ${e.message}")
-                return "Error summarizing text"
-            }
-        }
+        fun summarizeText(text: String): String =
+            generateResponse("Summarize this in two sentences. Reply with only the summary.\n\n$text")
 
         @JavascriptInterface
-        fun generateResponse(prompt: String): String {
-            try {
-                speakText("Generating AI response")
-                return runBlocking {
-                    try {
-                        val messages = listOf(
-                            mapOf("role" to "user", "content" to prompt)
-                        )
-                        this@MainActivity.callStreaming16kAPI(messages, maxTokens = 200, mode = "fast")
-                    } catch (e: Exception) {
-                        "Error generating response"
-                    }
-                }
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error generating response: ${e.message}")
-                return "Error generating response"
-            }
+        fun generateResponse(prompt: String): String = runBlocking {
+            callStreaming16kAPI(listOf(mapOf("role" to "user", "content" to prompt)), maxTokens = 400, mode = "fast")
         }
 
         // Complete Device Monitoring Functions
@@ -7254,112 +6490,24 @@ Generate JavaScript automation code for the user's command:
         }
 
         @JavascriptInterface
-        fun getRunningApps(): String {
-            try {
-                val activityManager = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-                val runningApps = activityManager.runningAppProcesses
-                val appNames = runningApps.map { it.processName }.take(5).joinToString(", ")
-                return appNames
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error getting running apps: ${e.message}")
-                return "Error getting running apps"
-            }
-        }
-
-        @JavascriptInterface
-        fun getInstalledApps(): String {
-            try {
-                val installedApps = packageManager.getInstalledApplications(PackageManager.GET_META_DATA)
-                val appCount = installedApps.size
-                return "$appCount apps installed"
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error getting installed apps: ${e.message}")
-                return "Error getting installed apps"
-            }
-        }
+        fun getInstalledApps(): String = phone.apps().keys.sorted().joinToString(", ")
 
         // Complete Context-Aware Functions
         @JavascriptInterface
-        fun analyzeCurrentScreen(): String {
-            try {
-                speakText("Analyzing current screen")
-                return "Screen analysis initiated"
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error analyzing screen: ${e.message}")
-                return "Error analyzing screen"
-            }
+        fun analyzeCurrentScreen(): String = magicScraper("Describe what is on this screen.")
+
+        @JavascriptInterface
+        fun detectCurrentApp(): String = onScreen("") { service ->
+            val open = service.rootInActiveWindow?.packageName?.toString().orEmpty()
+            phone.apps().entries.firstOrNull { it.value.packageName == open }?.key ?: open
         }
 
         @JavascriptInterface
-        fun detectCurrentApp(): String {
-            try {
-                val activityManager = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-                val runningTasks = activityManager.getRunningTasks(1)
-                val currentApp = if (runningTasks.isNotEmpty()) {
-                    runningTasks[0].topActivity?.packageName ?: "Unknown"
-                } else {
-                    "Unknown"
-                }
-                speakText("Current app: $currentApp")
-                return currentApp
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error detecting current app: ${e.message}")
-                return "Error detecting app"
-            }
-        }
+        fun getScreenText(): String = onScreen("") { names(thingsOnScreen(it.rootInActiveWindow)) }
 
         @JavascriptInterface
-        fun getScreenText(): String {
-            try {
-                speakText("Getting screen text")
-
-                val commonTexts = listOf(
-                    "Home", "Back", "Menu", "Settings", "Search", "Profile",
-                    "Messages", "Notifications", "Camera", "Gallery", "Phone",
-                    "Contacts", "Calendar", "Email", "Browser", "Music",
-                    "Videos", "Photos", "Apps", "Downloads", "Recent"
-                )
-
-                val foundTexts = mutableListOf<String>()
-
-                for (text in commonTexts) {
-                    if (MyAccessibilityService.instance?.isTextPresentOnScreen(text) == true) {
-                        foundTexts.add(text)
-                    }
-                }
-
-                return if (foundTexts.isNotEmpty()) {
-                    "Found text elements: ${foundTexts.joinToString(", ")}"
-                } else {
-                    "No recognizable text elements found"
-                }
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error getting screen text: ${e.message}")
-                return "Error getting screen text"
-            }
-        }
-
-        @JavascriptInterface
-        fun findClickableElements(): String {
-            try {
-                speakText("Finding clickable elements")
-                return "Clickable elements search initiated"
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error finding clickable elements: ${e.message}")
-                return "Error finding clickable elements"
-            }
-        }
-
-        @JavascriptInterface
-        fun suggestNextAction(): String {
-            try {
-                speakText("Suggesting next action")
-                return "Next action suggestion initiated"
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error suggesting next action: ${e.message}")
-                return "Error suggesting action"
-            }
-        }
+        fun findClickableElements(): String =
+            onScreen("") { names(thingsOnScreen(it.rootInActiveWindow).filter { thing -> thing.tappable }) }
 
         // Complete Original Core Functions
         @JavascriptInterface
@@ -7386,65 +6534,21 @@ Generate JavaScript automation code for the user's command:
 
         @JavascriptInterface
         fun pressEnterKey() {
-            MyAccessibilityService.instance?.pressEnterKey()
+            if (!onScreen(true) { it.enter() }) speakText("I can't find a way to press Enter here")
         }
 
         @JavascriptInterface
-        fun simulateScrollToBottom() {
-            MyAccessibilityService.instance?.simulateScrollToBottom()
-        }
+        fun simulateScrollToBottom() = onScreen(Unit) { it.scrollToEnd(down = true) }
         @JavascriptInterface
         fun simulateScrollToBottomX(x: Int) {
             MyAccessibilityService.instance?.simulateScrollToBottomX(x)
         }
 
         @JavascriptInterface
-        fun simulateScrollToTop() {
-            MyAccessibilityService.instance?.simulateScrollToTop()
-        }
+        fun simulateScrollToTop() = onScreen(Unit) { it.scrollToEnd(down = false) }
 
         @JavascriptInterface
-        fun isTextPresentOnScreen(text: String): Boolean {
-            var description = "Output only YES or NO. Does this describe what is on the screen? :" + text
-            return try {
-                Log.d("AndroidJSInterface", "MagicScraper called with: $description")
-
-                // Use runBlocking to call the suspend function from sync context
-                runBlocking {
-                    speakText("Analyzing screen for $description")
-                    Log.d("MainActivity", "MagicScraper: Extracting '$description' from screen")
-
-                    // Get a screenshot
-                    val screenshot = takeScreenshotForAPI()
-                    if (screenshot == null) {
-                        Log.w("MainActivity", "No screenshot available for scraping")
-                        return@runBlocking "Error: No screenshot available"
-                    }
-
-                    // Convert to base64
-                    val base64Image = bitmapToBase64(screenshot)
-
-                    // Call AI API with scraping prompt
-                    val extractedInfo = callStreamingAPIWithImage(base64Image, description)
-
-                    var test = false
-
-                    if (extractedInfo.contains("YES") || extractedInfo.contains("yes")){
-                        test = true
-                    }
-
-                    Log.d("MainActivity", "MagicScraper: Extracted '$extractedInfo' for '$description'")
-
-                    speakText("Extracted: $extractedInfo")
-
-                    return@runBlocking test
-                }
-            } catch (e: Exception) {
-                Log.e("AndroidJSInterface", "Error in magicScraper: ${e.message}")
-                speakText("Error extracting information: ${e.message}")
-                "Error: ${e.message}"
-            } as Boolean
-        }
+        fun isTextPresentOnScreen(text: String): Boolean = onScreen(false) { it.shows(text) }
         @JavascriptInterface
         fun logWarning(tag: String, message: String) {
             Log.w(tag, message)
@@ -7973,11 +7077,6 @@ Generate JavaScript automation code for the user's command:
 
     private fun launchMedium() {
         speakText("Launching Medium")
-        val activityManager = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        activityManager.killBackgroundProcesses("com.medium.reader")
-
-        runBlocking { delay(1000) }
-
         val openMediumIntent = Intent(Intent.ACTION_VIEW, Uri.parse("medium://"))
         if (openMediumIntent.resolveActivity(packageManager) != null) {
             openMediumIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

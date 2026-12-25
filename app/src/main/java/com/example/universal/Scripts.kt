@@ -363,6 +363,21 @@ function toggleDoNotDisturb(enable) { Android.toggleDoNotDisturb(enable); }
 function setBrightness(level) { Android.setBrightness(level); }
 function setVolume(type, level) { Android.setVolume(type, level); }
 function lockScreen() { Android.lockScreen(); }
+function takeScreenshot() { Android.takeScreenshot(); }
+function pressBack() { Android.pressBack(); }
+function pressHome() { Android.pressHome(); }
+function openRecentApps() { Android.openRecentApps(); }
+function openNotifications() { Android.openNotifications(); }
+function volumeUp() { Android.volumeUp(); }
+function volumeDown() { Android.volumeDown(); }
+function nextTrack() { Android.nextTrack(); }
+function previousTrack() { Android.previousTrack(); }
+function playSong(song, app) { Android.playSong(song, app || ""); }
+function openWebsite(address) { Android.openWebsite(address); }
+function searchWeb(words) { Android.searchWeb(words); }
+function getCurrentTime() { return Android.getCurrentTime(); }
+function getCurrentDate() { return Android.getCurrentDate(); }
+function typeText(text) { return Android.typeText(text); }
 function vibrate(ms) { Android.vibrate(ms); }
 
 // Communication
@@ -380,7 +395,7 @@ function openGallery() { Android.openGallery(); }
 function openCamera() { Android.openCamera(); }
 function takePhoto() { Android.takePhoto(); }
 function openMusicPlayer() { Android.openMusicPlayer(); }
-function playMusic(path) { Android.playMusic(path); }
+function playMusic(path) { Android.playMusic(path || ""); }
 function pauseMusic() { Android.pauseMusic(); }
 function stopMusic() { Android.stopMusic(); }
 
@@ -388,35 +403,23 @@ function stopMusic() { Android.stopMusic(); }
 function openGoogleMaps() { Android.openGoogleMaps(); }
 function navigateToAddress(address) { Android.navigateToAddress(address); }
 function searchNearby(query) { Android.searchNearby(query); }
-function getCurrentLocation() { return Android.getCurrentLocation(); }
 function openUber() { Android.openUber(); }
 function openLyft() { Android.openLyft(); }
 
 // Hardware
 function toggleFlashlight(enable) { Android.toggleFlashlight(enable); }
-function takeFrontCamera() { Android.takeFrontCamera(); }
-function takeBackCamera() { Android.takeBackCamera(); }
-function recordAudio(duration) { Android.recordAudio(duration); }
 
 // App management
 function openPlayStore() { Android.openPlayStore(); }
 function searchPlayStore(query) { Android.searchPlayStore(query); }
 function openAppInfo(pkg) { Android.openAppInfo(pkg); }
-function forceStopApp(pkg) { Android.forceStopApp(pkg); }
 function clearAppCache(pkg) { Android.clearAppCache(pkg); }
 
 // Security
-function generateQRCode(data) { Android.generateQRCode(data); }
-function scanQRCode() { return Android.scanQRCode(); }
-function enableScreenLock(type, password) { Android.enableScreenLock(type, password); }
 
 // Network
-function connectToWiFi(ssid, password) { Android.connectToWiFi(ssid, password); }
-function disconnectFromWiFi() { Android.disconnectFromWiFi(); }
 function checkInternetConnection() { return Android.checkInternetConnection(); }
 function enableMobileData(enable) { Android.enableMobileData(enable); }
-function switchToMobileData() { Android.switchToMobileData(); }
-function switchToWiFi() { Android.switchToWiFi(); }
 
 // Accessibility & UI
 function enableTalkBack(enable) { Android.enableTalkBack(enable); }
@@ -424,7 +427,7 @@ function increaseFontSize() { Android.increaseFontSize(); }
 function decreaseFontSize() { Android.decreaseFontSize(); }
 function enableHighContrast(enable) { Android.enableHighContrast(enable); }
 function findElementByText(text) { return Android.findElementByText(text); }
-function waitForElement(text, timeout) { return Android.waitForElement(text, timeout); }
+function waitForElement(text, seconds) { return Android.waitForElement(text, seconds || 10); }
 function scrollUntilFound(text) { return Android.scrollUntilFound(text); }
 function swipeLeft() { Android.swipeLeft(); }
 function swipeRight() { Android.swipeRight(); }
@@ -435,8 +438,8 @@ function doubleClick(x, y) { Android.doubleClick(x, y); }
 
 // Productivity
 function openCalendar() { Android.openCalendar(); }
-function createEvent(title, date, time) { Android.createEvent(title, date, time); }
-function setAlarm(hour, minute, label) { Android.setAlarm(hour, minute, label); }
+function createEvent(title, date, time) { Android.createEvent(title, date || "", time || ""); }
+function setAlarm(hour, minute, label) { Android.setAlarm(hour, minute || 0, label || ""); }
 function setTimer(minutes) { Android.setTimer(minutes); }
 function openClock() { Android.openClock(); }
 function openNotes() { Android.openNotes(); }
@@ -450,7 +453,6 @@ function openBankingApp(name) { Android.openBankingApp(name); }
 function openPaymentApp(name) { Android.openPaymentApp(name); }
 
 // Advanced automation
-function extractTextFromImage(path) { return Android.extractTextFromImage(path); }
 function translateText(text, lang) { return Android.translateText(text, lang); }
 function summarizeText(text) { return Android.summarizeText(text); }
 function generateResponse(prompt) { return Android.generateResponse(prompt); }
@@ -459,7 +461,6 @@ function generateResponse(prompt) { return Android.generateResponse(prompt); }
 function getBatteryLevel() { return Android.getBatteryLevel(); }
 function getMemoryUsage() { return Android.getMemoryUsage(); }
 function getStorageSpace() { return Android.getStorageSpace(); }
-function getRunningApps() { return Android.getRunningApps(); }
 function getInstalledApps() { return Android.getInstalledApps(); }
 
 // Context-aware
@@ -467,7 +468,6 @@ function analyzeCurrentScreen() { return Android.analyzeCurrentScreen(); }
 function detectCurrentApp() { return Android.detectCurrentApp(); }
 function getScreenText() { return Android.getScreenText(); }
 function findClickableElements() { return Android.findClickableElements(); }
-function suggestNextAction() { return Android.suggestNextAction(); }
 
 
    function clickVideoUploadButton() {
