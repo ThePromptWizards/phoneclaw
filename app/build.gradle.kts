@@ -12,8 +12,8 @@ android {
         applicationId = "com.example.universal"
         minSdk = 24
         targetSdk = 33
-        versionCode = 1
-        versionName = "1.1.0"
+        versionCode = 2
+        versionName = "1.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -90,7 +90,7 @@ dependencies {
     implementation("com.google.code.gson:gson:2.10.1")
 
     // JavaScript Engine - FIXED VERSION
-    implementation("org.mozilla:rhino:1.7.13")
+    implementation("org.mozilla:rhino:1.7.15.1")
 
     // Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.7.3")

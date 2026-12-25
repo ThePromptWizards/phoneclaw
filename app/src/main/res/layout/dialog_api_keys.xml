@@ -12,6 +12,35 @@
         android:paddingTop="16dp"
         android:paddingEnd="24dp">
 
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/openRouterSignInButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="56dp"
+            android:text="Sign in free with OpenRouter"
+            android:textColor="#11111b"
+            android:textSize="16sp"
+            android:textStyle="bold"
+            app:backgroundTint="#89b4fa" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:layout_marginBottom="24dp"
+            android:text="No key to copy and no card needed. Free use is about 50 requests a day, and free AI models may keep what you send them."
+            android:textColor="#bac2de"
+            android:textSize="13sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="8dp"
+            android:text="Or use your own keys"
+            android:textColor="#cdd6f4"
+            android:textSize="14sp"
+            android:textStyle="bold" />
+
         <com.google.android.material.textfield.TextInputLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -41,13 +70,13 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginBottom="12dp"
-            android:hint="Moondream key"
+            android:hint="Moondream key (optional)"
             android:textColorHint="#bac2de"
             app:boxBackgroundMode="outline"
             app:boxStrokeColor="#89b4fa"
             app:endIconMode="password_toggle"
             app:endIconTint="#bac2de"
-            app:helperText="Finds buttons on the screen. Get one at moondream.ai"
+            app:helperText="Finds buttons by how they look. Get one at moondream.ai"
             app:helperTextTextColor="#bac2de"
             app:hintTextColor="#89b4fa">
 

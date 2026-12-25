@@ -156,6 +156,8 @@ private val cannotSeeScreen =
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) "I can't see the screen. Please check that PhoneClaw is on in Accessibility settings."
     else "I can't see the screen. Please close PhoneClaw, open it again, and allow screen capture."
 
+private const val accessibilityIsOff = "I can't use the screen yet. Please turn on PhoneClaw in Accessibility settings."
+
 /** Converts Moondream's 0..1 coordinates to pixels on the screen that was captured. */
 internal fun MoondreamPoint.toPixels(screenshot: Bitmap): Pair<Float, Float> =
     (x * screenshot.width).toFloat() to (y * screenshot.height).toFloat()
@@ -166,7 +168,9 @@ data class CronTask(
     val cronExpression: String,
     val createdAt: Long = System.currentTimeMillis(),
     var lastExecuted: Long = 0L,
-    var isActive: Boolean = true
+    var isActive: Boolean = true,
+    /** The script the AI wrote for this task, kept once it has worked. */
+    val script: String? = null
 )
 
 data class GenerationHistory(
@@ -200,6 +204,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
         const val KEY_CUSTOM_MODEL = "custom_model"
         const val KEY_REMOTE_SCRIPT = "remote_script_enabled"
         const val REASONING_TOKEN_ALLOWANCE = 2000
+        private val signInScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private var signIn: Deferred<Unit>? = null
         const val MICROPHONE_PERMISSION_REQUEST = 1001
         const val SETTINGS_REQUEST_CODE = 1002
         const val LOCATION_PERMISSION_REQUEST = 1003
@@ -1023,6 +1029,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
         }
         updateModelButton()
         updateApiKeysButton()
+        signIn?.takeIf { it.isActive }?.let { followSignIn(it) }
 
         initializeUserEmail()
         tts = TextToSpeech(this, this)
@@ -1246,7 +1253,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
         val builtIn = listOf(
             OpenRouterModel("google/gemini-3.8-flash", "Gemini 3.8 Flash"),
             OpenRouterModel("~google/gemini-flash-latest", "Gemini Flash (newest)"),
-            OpenRouterModel("openrouter/free", "Free models")
+            OpenRouterModel(OpenRouter.FREE, "Free models")
         )
         val custom = readSetting(KEY_CUSTOM_MODEL)
         return if (custom.isEmpty() || builtIn.any { it.id == custom }) {
@@ -1282,8 +1289,60 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
     }
 
     private fun updateApiKeysButton() {
-        val complete = readSetting(KEY_OPENROUTER_API_KEY).isNotEmpty() && moondreamKey().isNotEmpty()
-        apiKeysButton.text = if (complete) "API keys saved" else "Add API keys"
+        apiKeysButton.text = if (readSetting(KEY_OPENROUTER_API_KEY).isEmpty()) "Connect AI (free)" else "AI connected"
+    }
+
+    private fun signInToOpenRouter() {
+        val app = applicationContext
+        val settings = sharedPreferences
+        signIn?.cancel()
+        // Outlives this screen, because Android may recreate it while the browser is open.
+        val attempt = signInScope.async {
+            val key = OpenRouter.signIn(
+                open = { page -> withContext(Dispatchers.Main) { openSignInPage(page) } },
+                approved = {
+                    app.startActivity(
+                        Intent(app, MainActivity::class.java)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    )
+                }
+            )
+            settings.edit().apply {
+                putString(KEY_OPENROUTER_API_KEY, key)
+                if (!settings.contains(KEY_OPENROUTER_MODEL)) putString(KEY_OPENROUTER_MODEL, OpenRouter.FREE)
+            }.apply()
+        }
+        signIn = attempt
+        followSignIn(attempt)
+    }
+
+    private fun followSignIn(attempt: Deferred<Unit>) {
+        mainScope.launch {
+            try {
+                attempt.await()
+                updateApiKeysButton()
+                updateModelButton()
+                speakText("AI connected. Tap the microphone and tell me what to do.")
+                updateStatusWithAnimation("✅ AI connected - Tap button to speak")
+            } catch (e: CancellationException) {
+                throw e // replaced by a newer sign-in, or this screen has closed
+            } catch (e: Exception) {
+                Log.e("MainActivity", "OpenRouter sign-in failed: $e")
+                reportAiProblem(
+                    when (e) {
+                        is OpenRouter.SignInFailed -> e.message.orEmpty()
+                        is android.content.ActivityNotFoundException -> "Signing in needs a web browser. Please install one and try again."
+                        else -> "Signing in didn't work. Please try again."
+                    }
+                )
+            }
+        }
+    }
+
+    private fun openSignInPage(page: Uri) {
+        // This extra makes browsers that support it open on top of PhoneClaw, so closing the page returns here.
+        val onTop = Bundle().apply { putBinder("android.support.customtabs.extra.SESSION", null) }
+        startActivity(Intent(Intent.ACTION_VIEW, page).putExtras(onTop))
     }
 
     private fun showApiKeysDialog() {
@@ -1300,8 +1359,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
         modelInput.setText(readSetting(KEY_CUSTOM_MODEL))
         remoteScriptSwitch.isChecked = isRemoteScriptEnabled()
 
-        builder
-            .setTitle("API keys")
+        val dialog = builder
+            .setTitle("Connect AI")
             .setView(view)
             .setPositiveButton("Save") { _, _ ->
                 // Pasted keys often carry spaces or line breaks, which are illegal in HTTP headers.
@@ -1322,6 +1381,10 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
             }
             .setNegativeButton("Cancel", null)
             .show()
+        view.findViewById<MaterialButton>(R.id.openRouterSignInButton).setOnClickListener {
+            dialog.dismiss()
+            signInToOpenRouter()
+        }
     }
 
     /** Says and shows why an AI call failed, so a bad key is not mistaken for a bad command. */
@@ -1329,16 +1392,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
         Log.e("MainActivity", message)
         speakText(message)
         runOnUiThread { Toast.makeText(this, message, Toast.LENGTH_LONG).show() }
-    }
-
-    private fun describeOpenRouterFailure(httpCode: Int): String = when (httpCode) {
-        0 -> "Couldn't reach OpenRouter. Check the internet connection."
-        in 200..299 -> "The AI model returned an empty answer. Try again or pick another model."
-        401 -> "OpenRouter rejected the key. Check it under API keys."
-        402 -> "Your OpenRouter account needs credits for this model."
-        404 -> "That AI model isn't available. Pick another one."
-        429 -> "OpenRouter is limiting requests. Try again in a minute."
-        else -> "OpenRouter error $httpCode. Try again in a minute."
     }
 
     private fun getSelectedOpenRouterModelId(): String {
@@ -2866,15 +2919,15 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
                 updateStatusWithAnimation("⚡ Running task: ${task.taskDescription}")
                 speakText("Running task now: ${task.taskDescription}")
 
-                if (task.id == "universal_script_daily") {
+                val worked = if (task.id == "universal_script_daily") {
                     executeUniversalScript()
+                    true
                 } else {
-                    val automationCode = generateAutomationCodeWithFallback(task.taskDescription)
-                    executeGeneratedCode(automationCode)
+                    runScheduledTask(task)
                 }
 
-                speakText("Task executed successfully")
-                updateStatusWithAnimation("✅ Task completed successfully")
+                speakText(if (worked) "Task executed successfully" else "That task didn't work")
+                updateStatusWithAnimation(if (worked) "✅ Task completed successfully" else "❌ Task failed")
             } catch (e: Exception) {
                 Log.e("MainActivity", "Error running task: ${e.message}")
                 speakText("Error running task")
@@ -2903,9 +2956,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
             try {
                 updateStatusWithAnimation("⚡ Executing generated code...")
                 speakText("Running generated code")
-                executeGeneratedCode(code)
-                speakText("Code executed successfully")
-                updateStatusWithAnimation("✅ Code executed successfully")
+                val worked = executeGeneratedCode(code)
+                if (worked) speakText("Code executed successfully")
+                updateStatusWithAnimation(if (worked) "✅ Code executed successfully" else "❌ Error executing code")
             } catch (e: Exception) {
                 Log.e("MainActivity", "Error running code: ${e.message}")
                 speakText("Error running code")
@@ -3386,9 +3439,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
 
                     updateStatusWithAnimation("⚡ Executing automation...")
                     speakText("Executing automation code")
-                    executeGeneratedCode(automationCode)
-                    speakText("Command executed successfully")
-                    updateStatusWithAnimation("✅ Done - Tap button for next command")
+                    val worked = executeGeneratedCode(automationCode)
+                    if (worked) speakText("Command executed successfully")
+                    updateStatusWithAnimation(if (worked) "✅ Done - Tap button for next command" else "❌ Failed - Tap button to try again")
                 } else {
                     speakText("Sorry, I couldn't generate automation code for that command")
                     updateStatusWithAnimation("❌ Failed - Tap button to try again")
@@ -3624,6 +3677,16 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
         }
     }
 
+    /** Asks the AI only until a script works, so a frequent task doesn't use up the day's free requests. */
+    private suspend fun runScheduledTask(task: CronTask): Boolean {
+        val script = task.script ?: generateAutomationCode(task.taskDescription).ifEmpty { null }
+        val code = script ?: generateFallbackCode(task.taskDescription)
+        val worked = code.isNotEmpty() && executeGeneratedCode(code)
+        cronTasks[task.id]?.let { cronTasks[task.id] = it.copy(script = script.takeIf { worked }) }
+        saveCronTasks()
+        return worked
+    }
+
     private suspend fun checkAndExecuteCronTasks() {
         if (isDestroyed) return
 
@@ -3638,19 +3701,18 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
                     updateStatusWithAnimation("⏰ Executing: ${cronTask.taskDescription}")
                     speakText("Executing scheduled task: ${cronTask.taskDescription}")
 
-                    if (taskId == "universal_script_daily") {
+                    val worked = if (taskId == "universal_script_daily") {
                         executeUniversalScript()
+                        true
                     } else {
-                        val automationCode = generateAutomationCodeWithFallback(cronTask.taskDescription)
-                        executeGeneratedCode(automationCode)
+                        runScheduledTask(cronTask)
                     }
 
-                    cronTask.lastExecuted = currentTime
-                    cronTasks[taskId] = cronTask.copy(lastExecuted = currentTime)
+                    // The task may have been deleted while it ran.
+                    cronTasks[taskId]?.let { cronTasks[taskId] = it.copy(lastExecuted = currentTime) }
                     saveCronTasks()
 
-                    Log.d("MainActivity", "Cron task executed successfully: ${cronTask.taskDescription}")
-                    updateStatusWithAnimation("✅ Scheduled task completed")
+                    updateStatusWithAnimation(if (worked) "✅ Scheduled task completed" else "❌ Scheduled task failed")
                     updateUI()
                 }
             } catch (e: Exception) {
@@ -3755,6 +3817,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
                     put("createdAt", task.createdAt)
                     put("lastExecuted", task.lastExecuted)
                     put("isActive", task.isActive)
+                    put("script", task.script)
                 }
                 jsonObject.put(key, taskJson)
             }
@@ -3781,7 +3844,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
                             cronExpression = taskJson.getString("cronExpression"),
                             createdAt = taskJson.optLong("createdAt", System.currentTimeMillis()),
                             lastExecuted = taskJson.optLong("lastExecuted", 0L),
-                            isActive = taskJson.optBoolean("isActive", true)
+                            isActive = taskJson.optBoolean("isActive", true),
+                            script = taskJson.optString("script").ifEmpty { null }
                         )
 
                         cronTasks[task.id] = task
@@ -3837,186 +3901,105 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
 
         val apiKey = readSetting(KEY_OPENROUTER_API_KEY)
         if (apiKey.isEmpty()) {
-            reportAiProblem("Add your OpenRouter key first. Tap Add API keys.")
+            reportAiProblem("Connect the AI first. Tap Connect AI.")
             return@withContext ""
         }
 
-        val maxRetries = 3
-        var currentRetry = 0
-        var result = ""
-        var httpCode = 0 // stays 0 when OpenRouter never answers
-        var selectedModelHttpCode = 0
+        val withPicture = messages.any { "data:image/" in it["content"].orEmpty() }
+        val selected = getSelectedOpenRouterModelId()
+        // A free choice never falls back to a model that bills. A paid one can fall back to the free ones.
+        val models = buildList {
+            if (selected != OpenRouter.FREE) add(selected)
+            if (!OpenRouter.isFree(selected)) addAll(getOpenRouterModelOptions().map { it.id }.filterNot(OpenRouter::isFree))
+            addAll(OpenRouter.freeModels(withPicture))
+        }.distinct()
 
-        val client = OkHttpClient.Builder()
-            .connectTimeout(300, TimeUnit.SECONDS)
-            .readTimeout(300, TimeUnit.SECONDS)
-            .writeTimeout(300, TimeUnit.SECONDS)
-            .callTimeout(600, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-            .build()
+        val client = OpenRouter.client()
+        var httpCode = 0 // 0 while OpenRouter hasn't answered
+        var responseBody = ""
+        var outOfCredit = false
 
-        val modelOptions = getOpenRouterModelOptions()
-        val selectedModel = getSelectedOpenRouterModelId()
-        val models = if (selectedModel == "openrouter/free" || selectedModel.endsWith(":free")) {
-            listOf(selectedModel) // never fall back from a free model to one that bills
-        } else if (modelOptions.isNotEmpty()) {
-            val ordered = mutableListOf<String>()
-            if (modelOptions.any { it.id == selectedModel }) {
-                ordered.add(selectedModel)
-            }
-            for (option in modelOptions) {
-                if (option.id != selectedModel) {
-                    ordered.add(option.id)
-                }
-            }
-            ordered
-        } else {
-            listOf(selectedModel)
-        }
+        for (model in models) {
+            val free = OpenRouter.isFree(model)
+            if (outOfCredit && !free) continue
 
-        for (modelIndex in models.indices) {
-            val currentModel = models[modelIndex]
-            currentRetry = 0
-
-            Log.d("MainActivity", "Trying model: $currentModel")
-
-            while (currentRetry < maxRetries && result.isEmpty()) {
+            for (attempt in 1..3) {
+                if (!isActive || isDestroyed) return@withContext ""
                 httpCode = 0
+                responseBody = ""
                 try {
-                    val openRouterMessages = org.json.JSONArray()
-                    messages.forEach { messageMap ->
-                        val messageJson = JSONObject()
-                        messageJson.put("role", messageMap["role"] ?: "user")
-
-                        val content = messageMap["content"] ?: ""
-
-                        if (content.contains("data:image/") || content.contains("http")) {
-                            val contentArray = org.json.JSONArray()
-
-                            val textPart = JSONObject()
-                            textPart.put("type", "text")
-                            textPart.put("text", content.replace(Regex("data:image/[^;]+;base64,[A-Za-z0-9+/=]+"), "[Image]"))
-                            contentArray.put(textPart)
-
-                            val imageRegex = Regex("(data:image/[^;]+;base64,[A-Za-z0-9+/=]+|https?://[^\\s]+\\.(jpg|jpeg|png|gif|webp))")
-                            val imageMatch = imageRegex.find(content)
-                            if (imageMatch != null) {
-                                val imagePart = JSONObject()
-                                imagePart.put("type", "image_url")
-                                val imageUrl = JSONObject()
-                                imageUrl.put("url", imageMatch.value)
-                                imagePart.put("image_url", imageUrl)
-                                contentArray.put(imagePart)
-                            }
-
-                            messageJson.put("content", contentArray)
-                        } else {
-                            messageJson.put("content", content)
-                        }
-
-                        openRouterMessages.put(messageJson)
-                    }
-
-                    val requestBodyJson = JSONObject().apply {
-                        put("model", currentModel)
-                        put("messages", openRouterMessages)
-                        // Current models think first, and that counts against max_tokens.
-                        put("max_tokens", maxTokens + REASONING_TOKEN_ALLOWANCE)
-                        put("reasoning", JSONObject().put("effort", if (mode == "fast") "minimal" else "low"))
-                        put("temperature", if (mode == "fast") 0.7 else 0.3)
-                        put("top_p", 1.0)
-                        put("frequency_penalty", 0.0)
-                        put("presence_penalty", 0.0)
-                        put("stream", false)
-                    }
-                    if (!isActive || isDestroyed) return@withContext ""
-
-                    val mediaType = "application/json; charset=utf-8".toMediaTypeOrNull()
-                    val requestBody = requestBodyJson.toString().toRequestBody(mediaType)
-
-                    val request = Request.Builder()
-                        .url("https://openrouter.ai/api/v1/chat/completions")
-                        .header("Content-Type", "application/json")
-                        .header("Authorization", "Bearer $apiKey")
-                        .header("HTTP-Referer", "getsupers.com")
-                        .header("X-Title", "PhoneClaw")
-                        .post(requestBody)
-                        .build()
-
-                    Log.d("MainActivity", "Making API request to OpenRouter with model: $currentModel")
-
-                    client.newCall(request).execute().use { response ->
+                    Log.d("MainActivity", "Asking $model (attempt $attempt)")
+                    client.newCall(openRouterRequest(apiKey, model, messages, maxTokens, mode)).execute().use { response ->
                         httpCode = response.code
-                        val responseBody = response.body?.string() ?: ""
-
-                        when {
-                            response.isSuccessful -> {
-                                try {
-                                    val responseJson = JSONObject(responseBody)
-                                    val choices = responseJson.getJSONArray("choices")
-
-                                    if (choices.length() > 0) {
-                                        val choice = choices.getJSONObject(0)
-                                        val message = choice.getJSONObject("message")
-                                        result = if (message.isNull("content")) "" else message.getString("content").trim()
-
-                                        Log.d("MainActivity", "Successfully got response from $currentModel: ${result.take(100)}...")
-
-                                        if (responseJson.has("usage")) {
-                                            val usage = responseJson.getJSONObject("usage")
-                                            Log.d("MainActivity", "Token usage - Prompt: ${usage.optInt("prompt_tokens", 0)}, Completion: ${usage.optInt("completion_tokens", 0)}")
-                                        }
-
-                                        if (result.isNotEmpty()) return@withContext result
-                                        Log.w("MainActivity", "$currentModel returned an empty answer")
-                                    } else {
-                                        Log.w("MainActivity", "$currentModel returned no choices")
-                                    }
-                                } catch (e: Exception) {
-                                    Log.e("MainActivity", "Error parsing OpenRouter response: ${e.message}")
-                                    Log.e("MainActivity", "Response body: $responseBody")
-                                }
-                            }
-                            else -> {
-                                Log.e("MainActivity", "OpenRouter API error. Code: ${response.code}")
-                                Log.e("MainActivity", "Error response: $responseBody")
-                            }
-                        }
+                        responseBody = response.body?.string().orEmpty()
                     }
-
+                    if (httpCode in 200..299) {
+                        val json = JSONObject(responseBody)
+                        val message = json.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")
+                        val answer = if (message == null || message.isNull("content")) "" else message.optString("content").trim()
+                        if (answer.isNotEmpty()) return@withContext answer
+                        // A model that fails partway is reported inside a successful reply.
+                        httpCode = json.optJSONObject("error")?.optInt("code") ?: httpCode
+                    }
                 } catch (e: Exception) {
-                    Log.e("MainActivity", "OpenRouter API exception (attempt ${currentRetry + 1} with $currentModel): ${e.message}")
-                    e.printStackTrace()
+                    Log.e("MainActivity", "OpenRouter request to $model failed: ${e.message}")
                 }
+                Log.w("MainActivity", "$model gave no answer (HTTP $httpCode): ${responseBody.take(300)}")
 
-                // Other client errors fail the same way every time, so move on instead of retrying.
-                val retryable = httpCode !in 400..499 || httpCode == 408 || httpCode == 429
-                when {
-                    result.isEmpty() && retryable && currentRetry < maxRetries - 1 -> {
-                        currentRetry++
-                        val delayMs = 2000L * currentRetry
-                        Log.d("MainActivity", "Retrying in ${delayMs}ms...")
-                        delay(delayMs)
-                    }
-                    else -> break
+                // Failed tries count against the daily free limit, so a busy free model is not asked again.
+                val worthRetrying = when (httpCode) {
+                    0, 408, in 500..599 -> !free || httpCode == 0
+                    429, in 200..299 -> !free
+                    else -> false
                 }
+                if (!worthRetrying || attempt == 3) break
+                delay(2000L * attempt)
             }
 
-            if (result.isNotEmpty()) {
-                break
-            }
-
-            if (modelIndex == 0) selectedModelHttpCode = httpCode
-            if (httpCode == 401 || httpCode == 0) break // a bad key or no internet fails for every model
-            Log.w("MainActivity", "Model $currentModel failed (HTTP $httpCode), trying next model...")
+            // A bad key, no internet or a spent daily limit fails the same way for every model.
+            if (httpCode == 401 || httpCode == 0 || OpenRouter.isUsedUpForToday(httpCode, responseBody)) break
+            if (httpCode == 402) outOfCredit = true
         }
 
-        // Callers run the result as code, so a failure must be empty rather than an apology.
-        if (result.isEmpty()) {
-            reportAiProblem(describeOpenRouterFailure(selectedModelHttpCode))
-        }
+        // Callers run the answer as code, so a failure must be empty rather than an apology.
+        reportAiProblem(OpenRouter.explain(httpCode, responseBody))
+        return@withContext ""
+    }
 
-        return@withContext result
+    private fun openRouterRequest(
+        apiKey: String,
+        model: String,
+        messages: List<Map<String, String>>,
+        maxTokens: Int,
+        mode: String
+    ): Request {
+        val picture = Regex("(data:image/[^;]+;base64,[A-Za-z0-9+/=]+|https?://[^\\s]+\\.(jpg|jpeg|png|gif|webp))")
+        val messagesJson = org.json.JSONArray()
+        for (message in messages) {
+            val content = message["content"].orEmpty()
+            val found = picture.find(content)
+            messagesJson.put(
+                JSONObject().put("role", message["role"] ?: "user").put(
+                    "content",
+                    if (found == null) content else org.json.JSONArray()
+                        .put(JSONObject().put("type", "text").put("text", content.replace(Regex("data:image/[^;]+;base64,[A-Za-z0-9+/=]+"), "[Image]")))
+                        .put(JSONObject().put("type", "image_url").put("image_url", JSONObject().put("url", found.value)))
+                )
+            )
+        }
+        val body = JSONObject()
+            .put("model", model)
+            .put("messages", messagesJson)
+            // Current models think first, and that counts against max_tokens.
+            .put("max_tokens", maxTokens + REASONING_TOKEN_ALLOWANCE)
+            .put("reasoning", JSONObject().put("effort", if (mode == "fast") "minimal" else "low"))
+            .put("temperature", if (mode == "fast") 0.7 else 0.3)
+            .put("stream", false)
+        return Request.Builder()
+            .url("https://openrouter.ai/api/v1/chat/completions")
+            .header("Authorization", "Bearer $apiKey")
+            .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
+            .build()
     }
 
     private suspend fun generateAutomationCode(userCommand: String): String = withContext(Dispatchers.IO) {
@@ -4026,18 +4009,23 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
             val systemPrompt = buildAutomationSystemPrompt()
             val userPrompt = "User Command: $userCommand"
 
-            val messages = listOf(
+            val messages = mutableListOf(
                 mapOf("role" to "system", "content" to systemPrompt),
                 mapOf("role" to "user", "content" to userPrompt)
             )
 
-            val result = callStreaming16kAPI(messages, maxTokens = 1200, mode = "best")
-
-            if (result.isNotEmpty()) {
-                extractJavaScriptCode(result)
-            } else {
-                ""
+            // Free models sometimes write a script that can't run. Say what is wrong and ask once more.
+            repeat(2) {
+                val answer = callStreaming16kAPI(messages, maxTokens = 1200, mode = "best")
+                if (answer.isEmpty()) return@withContext ""
+                val script = scriptIn(answer)
+                val problem = scriptProblem(script) ?: return@withContext script
+                Log.w("MainActivity", "The AI's script can't run: $problem")
+                messages += mapOf("role" to "assistant", "content" to script)
+                messages += mapOf("role" to "user", "content" to "That script can't run: $problem. " +
+                    "Use only the functions you were given. Reply with the corrected JavaScript and nothing else.")
             }
+            ""
         } catch (e: Exception) {
             Log.e("MainActivity", "Error generating automation code: ${e.message}")
             ""
@@ -4049,6 +4037,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
 You are an advanced automation code generator for Android phones. Generate JavaScript code to automate phone interactions based on user commands.
 
 AVAILABLE FUNCTIONS:
+
+## Any App, Any Screen (use these when nothing more specific fits):
+- openApp(name) - Open any installed app by the name under its icon
+- magicClicker(description) - Find something on the screen and tap it. Use the exact words shown on it when you know them. Returns true if it was found
+- magicScraper(question) - Look at the screen and answer a question about it (returns text)
 
 ## Core App Launching:
 - launchTikTok() - Launch TikTok app
@@ -4225,11 +4218,13 @@ RULES:
 3. Add delays between actions: delay(2000) for 2 seconds
 4. Always start with speakText() to confirm the action
 5. Use specific coordinates only when necessary
-6. Prefer content description clicks over coordinates
+6. Prefer magicClicker over coordinates
 7. Return only the JavaScript code, no markdown
 8. For complex tasks, break them into steps with delays
 9. Use appropriate error handling for all operations
 10. Combine multiple functions for sophisticated automation
+11. Call only the functions listed above
+12. Write plain JavaScript: no async, await, classes, imports, setTimeout or spread syntax
 
 SCHEDULING EXAMPLES:
 
@@ -4258,42 +4253,30 @@ speakText("Checking battery level");
 var level = getBatteryLevel();
 speakText("Battery is at " + level + " percent");
 
+User: "Search YouTube for piano music"
+Response:
+speakText("Searching YouTube for piano music");
+openApp("YouTube");
+delay(4000);
+magicClicker("Search");
+delay(2000);
+simulateTypeInFirstEditableField("piano music");
+delay(1000);
+pressEnterKey();
+
 Generate JavaScript automation code for the user's command:
         """.trimIndent()
     }
 
-    private fun extractJavaScriptCode(response: String): String {
-        val codeBlockRegex = "```(?:javascript|js)?\n(.*?)```".toRegex(RegexOption.DOT_MATCHES_ALL)
-        val codeBlockMatch = codeBlockRegex.find(response)
+    /** Runs a script and returns whether it finished without an error. */
+    private suspend fun executeGeneratedCode(code: String): Boolean {
+        if (isDestroyed) return false
 
-        if (codeBlockMatch != null) {
-            return codeBlockMatch.groupValues[1].trim()
-        }
-
-        val lines = response.split("\n")
-        val jsLines = lines.filter { line ->
-            val trimmed = line.trim()
-            trimmed.isNotEmpty() &&
-                    !trimmed.startsWith("//") &&
-                    (trimmed.contains("(") || trimmed.contains(";") || trimmed.contains("{"))
-        }
-
-        return if (jsLines.isNotEmpty()) {
-            jsLines.joinToString("\n")
-        } else {
-            response.trim()
-        }
-    }
-
-    private suspend fun executeGeneratedCode(code: String) {
-        if (isDestroyed) return
-
-        withContext(Dispatchers.Default) {
-            var context: org.mozilla.javascript.Context? = null
+        return withContext(Dispatchers.Default) {
+            val context = org.mozilla.javascript.Context.enter()
             try {
-                context = org.mozilla.javascript.Context.enter()
-
                 context.optimizationLevel = -1
+                context.languageVersion = org.mozilla.javascript.Context.VERSION_ES6
 
                 context.setClassShutter { className ->
                     !className.startsWith("javax.lang.model") &&
@@ -4304,475 +4287,17 @@ Generate JavaScript automation code for the user's command:
                 }
 
                 val scope = context.initStandardObjects()
-
-                val androidInterface = AndroidJSInterface()
-                scope.put("Android", scope, androidInterface)
-
-                val wrappedCode = """
-                // Core functions
-                function speakText(text) { Android.speakText(text); }
-                function delay(ms) { Android.delay(ms); }
-                
-                // Scheduling functions
-                function schedule(task, cronExpression) { Android.schedule(task, cronExpression); }
-                function clearSchedule() { Android.clearSchedule(); }
-                
-                //Automation functions 
-                function magicClicker(description){
-                Android.magicClicker(description)
-              //  Android.delay(3000);
-                }
-                function magicScraper(description){ return Android.magicScraper(description)}
-
-                function sendAgentEmail(to, subject, message) {
-                Android.sendAgentEmail(to, subject, message); 
-                }
-
-
-                // Safe number conversion functions
-                function safeInt(value, defaultVal) {
-                    if (value == null || value === undefined) return defaultVal || 0;
-                    if (typeof value === 'number') {
-                        if (isNaN(value) || !isFinite(value)) {
-                            Android.logWarning("JavaScript", "safeInt: Invalid number " + value);
-                            return defaultVal || 0;
-                        }
-                        return Math.floor(value);
-                    }
-                    if (typeof value === 'string') {
-                        var parsed = parseInt(value);
-                        if (isNaN(parsed)) {
-                            Android.logWarning("JavaScript", "safeInt: Cannot parse '" + value + "'");
-                            return defaultVal || 0;
-                        }
-                        return parsed;
-                    }
-                    Android.logWarning("JavaScript", "safeInt: Unknown type for " + value);
-                    return defaultVal || 0;
-                }
-                
-                function safeFloat(value, defaultVal) {
-                    if (value == null || value === undefined) return defaultVal || 0.0;
-                    if (typeof value === 'number') {
-                        if (isNaN(value) || !isFinite(value)) {
-                            Android.logWarning("JavaScript", "safeFloat: Invalid number " + value);
-                            return defaultVal || 0.0;
-                        }
-                        return value;
-                    }
-                    if (typeof value === 'string') {
-                        var parsed = parseFloat(value);
-                        if (isNaN(parsed)) {
-                            Android.logWarning("JavaScript", "safeFloat: Cannot parse '" + value + "'");
-                            return defaultVal || 0.0;
-                        }
-                        return parsed;
-                    }
-                    Android.logWarning("JavaScript", "safeFloat: Unknown type for " + value);
-                    return defaultVal || 0.0;
-                }
-                
-                // SharedPreferences helper object
-                function getSharedPreferences(name, mode) {
-                    return {
-                        getString: function(key, defaultValue) {
-                            return Android.getStringFromPrefs(name, key, defaultValue || "");
-                        },
-                        putString: function(key, value) {
-                            return Android.setStringToPrefs(name, key, value);
-                        },
-                        getInt: function(key, defaultValue) {
-                            return Android.getIntFromPrefs(name, key, defaultValue || 0);
-                        },
-                        putInt: function(key, value) {
-                            return Android.setIntToPrefs(name, key, value);
-                        },
-                        putLong: function(key, value) {
-                            return Android.setLongToPrefs(name, key, value);
-                        },
-                        getFloat: function(key, defaultValue) {
-                            return Android.getFloatFromPrefs(name, key, defaultValue || 0.0);
-                        },
-                        putFloat: function(key, value) {
-                            return Android.setFloatToPrefs(name, key, value);
-                        },
-                        getBoolean: function(key, defaultValue) {
-                            return Android.getBooleanFromPrefs(name, key, defaultValue || false);
-                        },
-                        putBoolean: function(key, value) {
-                            return Android.setBooleanToPrefs(name, key, value);
-                        },
-                        edit: function() {
-                            return this; // Return self for chaining
-                        },
-                        apply: function() {
-                            // No-op since we apply immediately in the individual methods
-                        },
-                        commit: function() {
-                            // No-op since we apply immediately in the individual methods
-                            return true;
-                        }
-                    };
-                }
-                // App launching
-                function launchTikTok() { Android.launchTikTok(); }
-                function launchYouTube() { Android.launchYouTube(); }
-                function launchInstagram() { Android.launchInstagram(); }
-                function launchTwitter() { Android.launchTwitter(); }
-                function launchReddit() { Android.launchReddit(); }
-                function launchMedium() { Android.launchMedium(); }
-                function launchTelegram() { Android.launchTelegram(); }
-                function launchWhatsApp() { Android.launchWhatsApp(); }
-                function launchSnapchat() { Android.launchSnapchat(); }
-                function launchLinkedIn() { Android.launchLinkedIn(); }
-                function launchPinterest() { Android.launchPinterest(); }
-                function launchTwitch() { Android.launchTwitch(); }
-                function launchDiscord() { Android.launchDiscord(); }
-                function launchSpotify() { Android.launchSpotify(); }
-                function launchNetflix() { Android.launchNetflix(); }
-                function launchGmail() { Android.launchGmail(); }
-                function sendEmail(to, subject, body) { Android.sendEmail(to, subject, body); }
- function findNodeByClassNameAndIndex(className, index) {
-                    return Android.findNodeByClassNameAndIndex(className, safeInt(index, 0));
-                }
-                
-                
-                
-                function performNodeClick(node) {
-                    Android.performNodeClick(node);
-                }
-                
-                function isTextPresentOnScreen(text) {
-                    return Android.isTextPresentOnScreen(text);
-                }
-                   function handleTikTokStartupScreens() {
-                    return Android.handleTikTokStartupScreens();
-                }
-                
-                function getContentDescriptionForNodeContaining(text) {
-                    return Android.getContentDescriptionForNodeContaining(text);
-                }
-                
-                // Data fetching functions handleTikTokStartupScreens
-                function fetchAgentAccounts() {
-                    return Android.fetchAgentAccounts();
-                }
-                
-                // String utility functions
-                function replaceAll(str, searchValue, replaceValue) {
-                    return Android.replaceAll(str, searchValue, replaceValue);
-                }
-                function fetchAgentServer() {
-                    return Android.fetchAgentServer();
-                }
-                
-                function fetchAgentAccountsYoutube() {
-                    return Android.fetchAgentAccountsYoutube();
-                }
-                
-                function fetchAgentServerYoutube() {
-                    return Android.fetchAgentServerYoutube();
-                }
-                
-                function fetchAgentAccountsTwitter() {
-                    return Android.fetchAgentAccountsTwitter();
-                }
-                function fetchAgentAccountsInstagram() {
-                    return Android.fetchAgentAccountsInstagram();
-                }
-
-                function fetchAgentServerInstagram() {
-                    return Android.fetchAgentServerInstagram();
-                }
-
-                function checkAgentAccountsInstagram(account) {
-                    Android.checkAgentAccountsInstagram(account);
-                }
-
-                function doFullUploadSequenceInstagram(caption, email, randomAccount, server) {
-                    Android.doFullUploadSequenceInstagram(caption, email, randomAccount, server);
-                }
-
-                function launchInstagram() {
-                    Android.launchInstagram();
-                }
-                function fetchAgentServerTwitter() {
-                    return Android.fetchAgentAccountsTwitter();
-                }
-                
-                function fetchTodaysVideoSync(email, server) {
-                    return Android.fetchTodaysVideoSync(email, server);
-                }
-                
-                function fetchBio(email, server) {
-                    return Android.fetchBio(email, server);
-                }
-                
-                function fetchBlogPost(caption, username) {
-                    return Android.fetchBlogPost(caption, username);
-                }
-                
-                function fetchSearch(caption, username) {
-                    return Android.fetchSearch(caption, username);
-                }
-             function getAutoCommentCampaignForServer(email, serverId) {
-    return Android.getAutoCommentCampaignForServer(email, serverId);
-}
-
-                function fetchReply(postText, username) {
-                    return Android.fetchReply(postText, username);
-                }
-                
-                // File and upload functions
-                function downloadVideo(url, filename) {
-                    return Android.downloadVideo(url, filename);
-                }
-                
-                function downloadProfileImage(email, server) {
-                    return Android.downloadProfileImage(email, server);
-                }
-                
-                function downloadRandomBrandAssets(email, server) {
-                    Android.downloadRandomBrandAssets(email, server);
-                }
-                
-                function doFullUploadSequence(caption, email, randomAccount, server) {
-                    Android.doFullUploadSequence(caption, email, randomAccount, server);
-                }
-                
-                function doFullUploadSequenceYoutube(caption, email, server) {
-                    Android.doFullUploadSequenceYoutube(caption, email, server);
-                }
-                
-                function doFullUploadSequenceTwitter(caption, email, server) {
-                    Android.doFullUploadSequenceTwitter(caption, email, server);
-                }
-                
-                function markVideoAsPosted(email, key) {
-                    Android.markVideoAsPosted(email, key);
-                }
-                   function clickVideoUploadButton() {
-                    Android.clickVideoUploadButton();
-                }
-                function takeScreenshotAndUploadToLogs(email, prefix, server) {
-                    Android.takeScreenshotAndUploadToLogs(email, prefix, server);
-                }
-                 function clickElementByArea(area) {
-                    Android.clickElementByArea(area);
-                }  
-                     function simulateType(id, text) {
-                    Android.simulateType(id, text);
-                }
-                   function split(str, delimiter) {
-                    return Android.split(str, delimiter);
-                }
-                
-                
-                            function clickElementByViewId(id) {
-                    Android.clickElementByViewId(id);
-                }
-                function checkAgentAccounts(account) {
-                    Android.checkAgentAccounts(account);
-                }
-                
-                function checkAgentAccountsYoutube(account) {
-                    Android.checkAgentAccountsYoutube(account);
-                }
-                
-                function checkAgentAccountsTwitter(account) {
-                    Android.checkAgentAccountsTwitter(account);
-                }
-                
-                // Logging
-                function logInfo(tag, message) {
-                    Android.logInfo(tag, message);
-                }
-                
-                function logWarning(tag, message) {
-                    Android.logWarning(tag, message);
-                }
-                
-                // System settings
-                function openWiFiSettings() { Android.openWiFiSettings(); }
-                function openBluetoothSettings() { Android.openBluetoothSettings(); }
-                function openLocationSettings() { Android.openLocationSettings(); }
-                function openBatterySettings() { Android.openBatterySettings(); }
-                function openDisplaySettings() { Android.openDisplaySettings(); }
-                function openSoundSettings() { Android.openSoundSettings(); }
-                function openStorageSettings() { Android.openStorageSettings(); }
-                function openPrivacySettings() { Android.openPrivacySettings(); }
-                function openSecuritySettings() { Android.openSecuritySettings(); }
-                function openDeveloperOptions() { Android.openDeveloperOptions(); }
-                
-                // System controls
-                function toggleWiFi(enable) { Android.toggleWiFi(enable); }
-                function toggleBluetooth(enable) { Android.toggleBluetooth(enable); }
-                function toggleLocationServices(enable) { Android.toggleLocationServices(enable); }
-                function toggleAirplaneMode(enable) { Android.toggleAirplaneMode(enable); }
-                function toggleAutoRotate(enable) { Android.toggleAutoRotate(enable); }
-                function toggleDoNotDisturb(enable) { Android.toggleDoNotDisturb(enable); }
-                function setBrightness(level) { Android.setBrightness(level); }
-                function setVolume(type, level) { Android.setVolume(type, level); }
-                function lockScreen() { Android.lockScreen(); }
-                function vibrate(ms) { Android.vibrate(ms); }
-                
-                // Communication
-                function makePhoneCall(number) { Android.makePhoneCall(number); }
-                function sendSMS(number, message) { Android.sendSMS(number, message); }
-                function openDialer() { Android.openDialer(); }
-                function openContacts() { Android.openContacts(); }
-                function openMessages() { Android.openMessages(); }
-                function openGmail() { Android.openGmail(); }
-                function composeEmail(to, subject, body) { Android.composeEmail(to, subject, body); }
-                
-                // File & Media
-                function openFileManager() { Android.openFileManager(); }
-                function openGallery() { Android.openGallery(); }
-                function openCamera() { Android.openCamera(); }
-                function takePhoto() { Android.takePhoto(); }
-                function openMusicPlayer() { Android.openMusicPlayer(); }
-                function playMusic(path) { Android.playMusic(path); }
-                function pauseMusic() { Android.pauseMusic(); }
-                function stopMusic() { Android.stopMusic(); }
-                
-                // Navigation
-                function openGoogleMaps() { Android.openGoogleMaps(); }
-                function navigateToAddress(address) { Android.navigateToAddress(address); }
-                function searchNearby(query) { Android.searchNearby(query); }
-                function getCurrentLocation() { return Android.getCurrentLocation(); }
-                function openUber() { Android.openUber(); }
-                function openLyft() { Android.openLyft(); }
-                
-                // Hardware
-                function toggleFlashlight(enable) { Android.toggleFlashlight(enable); }
-                function takeFrontCamera() { Android.takeFrontCamera(); }
-                function takeBackCamera() { Android.takeBackCamera(); }
-                function recordAudio(duration) { Android.recordAudio(duration); }
-                
-                // App management
-                function openPlayStore() { Android.openPlayStore(); }
-                function searchPlayStore(query) { Android.searchPlayStore(query); }
-                function openAppInfo(pkg) { Android.openAppInfo(pkg); }
-                function forceStopApp(pkg) { Android.forceStopApp(pkg); }
-                function clearAppCache(pkg) { Android.clearAppCache(pkg); }
-                
-                // Security
-                function generateQRCode(data) { Android.generateQRCode(data); }
-                function scanQRCode() { return Android.scanQRCode(); }
-                function enableScreenLock(type, password) { Android.enableScreenLock(type, password); }
-                
-                // Network
-                function connectToWiFi(ssid, password) { Android.connectToWiFi(ssid, password); }
-                function disconnectFromWiFi() { Android.disconnectFromWiFi(); }
-                function checkInternetConnection() { return Android.checkInternetConnection(); }
-                function enableMobileData(enable) { Android.enableMobileData(enable); }
-                function switchToMobileData() { Android.switchToMobileData(); }
-                function switchToWiFi() { Android.switchToWiFi(); }
-                
-                // Accessibility & UI
-                function enableTalkBack(enable) { Android.enableTalkBack(enable); }
-                function increaseFontSize() { Android.increaseFontSize(); }
-                function decreaseFontSize() { Android.decreaseFontSize(); }
-                function enableHighContrast(enable) { Android.enableHighContrast(enable); }
-                function findElementByText(text) { return Android.findElementByText(text); }
-                function waitForElement(text, timeout) { return Android.waitForElement(text, timeout); }
-                function scrollUntilFound(text) { return Android.scrollUntilFound(text); }
-                function swipeLeft() { Android.swipeLeft(); }
-                function swipeRight() { Android.swipeRight(); }
-                function swipeUp() { Android.swipeUp(); }
-                function swipeDown() { Android.swipeDown(); }
-                function longPress(x, y) { Android.longPress(x, y); }
-                function doubleClick(x, y) { Android.doubleClick(x, y); }
-                
-                // Productivity
-                function openCalendar() { Android.openCalendar(); }
-                function createEvent(title, date, time) { Android.createEvent(title, date, time); }
-                function setAlarm(hour, minute, label) { Android.setAlarm(hour, minute, label); }
-                function setTimer(minutes) { Android.setTimer(minutes); }
-                function openClock() { Android.openClock(); }
-                function openNotes() { Android.openNotes(); }
-                function createNote(title, content) { Android.createNote(title, content); }
-                function openGoogleDocs() { Android.openGoogleDocs(); }
-                
-                // Shopping & Finance
-                function openAmazon() { Android.openAmazon(); }
-                function searchProduct(query) { Android.searchProduct(query); }
-                function openBankingApp(name) { Android.openBankingApp(name); }
-                function openPaymentApp(name) { Android.openPaymentApp(name); }
-                
-                // Advanced automation
-                function extractTextFromImage(path) { return Android.extractTextFromImage(path); }
-                function translateText(text, lang) { return Android.translateText(text, lang); }
-                function summarizeText(text) { return Android.summarizeText(text); }
-                function generateResponse(prompt) { return Android.generateResponse(prompt); }
-                
-                // Device monitoring
-                function getBatteryLevel() { return Android.getBatteryLevel(); }
-                function getMemoryUsage() { return Android.getMemoryUsage(); }
-                function getStorageSpace() { return Android.getStorageSpace(); }
-                function getRunningApps() { return Android.getRunningApps(); }
-                function getInstalledApps() { return Android.getInstalledApps(); }
-                
-                // Context-aware
-                function analyzeCurrentScreen() { return Android.analyzeCurrentScreen(); }
-                function detectCurrentApp() { return Android.detectCurrentApp(); }
-                function getScreenText() { return Android.getScreenText(); }
-                function findClickableElements() { return Android.findClickableElements(); }
-                function suggestNextAction() { return Android.suggestNextAction(); }
-                
-                
-                   function clickVideoUploadButton() {
-                    Android.clickVideoUploadButton();
-                }
-                     function clickFirstSong() {
-                    Android.clickFirstSong();
-                }
-                   function clickAddSound() {
-                    Android.clickAddSound();
-                }
-                
-                // Original core functions
-                function simulateClick(x, y) { Android.simulateClick(x, y); }
-                function clickNodesByContentDescription(desc) { Android.clickNodesByContentDescription(desc); }
-                function simulateTypeInFirstEditableField(text) { Android.simulateTypeInFirstEditableField(text); }
-                function simulateTypeInSecondEditableField(text) { Android.simulateTypeInSecondEditableField(text); }
-                function pressEnterKey() { Android.pressEnterKey(); }
-                function simulateScrollToBottom() { Android.simulateScrollToBottom(); }
-                                function simulateScrollToBottomX(X) { Android.simulateScrollToBottomX(X); }
-
-                function simulateScrollToTop() { Android.simulateScrollToTop(); }
-                function isTextPresentOnScreen(text) { return Android.isTextPresentOnScreen(text); }
-                
-                function simulateTypeByClass(className, text) {
-                    Android.simulateTypeByClass(className, text);
-                }
-                  function check2FA() {
-                    Android.check2FA();
-                }
-                    
-                function simulateDeleteByClass(className) {
-                    Android.simulateDeleteByClass(className);
-                }
-                function typeOne(text) { Android.simulateTypeInFirstEditableField(text); }
-                function typeTwo(text) { Android.simulateTypeInSecondEditableField(text); }
-                // Execute the generated code
-                try {
-                    $code
-                } catch (error) {
-                    Android.speakText("Error executing automation: " + error.message);
-                    Android.logInfo("AutomationError", error.message);
-                }
-                """.trimIndent()
-
-                context.evaluateString(scope, wrappedCode, "<voice_generated_script>", 1, null)
-
+                scope.put("Android", scope, AndroidJSInterface())
+                context.evaluateString(scope, scriptFunctions, "functions", 1, null)
+                context.evaluateString(scope, code, "script", 1, null)
+                true
             } catch (e: Exception) {
+                val reason = (e as? org.mozilla.javascript.RhinoException)?.details() ?: e.message
                 Log.e("MainActivity", "JavaScript execution error: ${e.message}")
-                withContext(Dispatchers.Main) {
-                    speakText("Error executing automation: ${e.message}")
-                }
+                speakText("Error executing automation: $reason")
+                false
             } finally {
-                context?.let { org.mozilla.javascript.Context.exit() }
+                org.mozilla.javascript.Context.exit()
             }
         }
     }
@@ -5664,72 +5189,82 @@ Generate JavaScript automation code for the user's command:
         }
 
 
-        @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+        /** Taps what [description] means and returns once that is done, so the next line of a script finds the new screen. */
         @JavascriptInterface
-        fun magicClicker(description: String) {
-            if (isDestroyed) {
-                Log.w("MainActivity", "Activity destroyed, skipping magicClicker")
-                return
-            }
+        fun magicClicker(description: String): Boolean =
+            !isDestroyed && runBlocking { mainScope.async(Dispatchers.Default) { findAndTap(description) }.await() }
 
-            Log.d("MainActivity", "MagicClicker: Searching for '$description'")
-
-            // FIXED: Use launch instead of runBlocking
-            mainScope.launch {
-                try {
-                    speakText("Looking for $description on screen")
-
-                    // Add cancellation check
-                    if (!isActive || isDestroyed) return@launch
-
-                    val screenshot = takeScreenshotForAPI()
-                    if (screenshot == null) {
-                        speakText(cannotSeeScreen)
-                        return@launch
-                    }
-
-                    // FIXED: Use try-finally to ensure bitmap cleanup
-                    try {
-                        val base64Image = bitmapToBase64(screenshot)
-
-                        if (!isActive || isDestroyed) return@launch
-
-
-                            val coordinates = callMoondreamAPI(base64Image, description)
-
-                            if (coordinates != null) {
-                                val (pixelX, pixelY) = coordinates.toPixels(screenshot)
-
-                                withContext(Dispatchers.Main) {
-                                    if (!isDestroyed) {
-                                        MyAccessibilityService.instance?.simulateClick(
-                                            pixelX,
-                                            pixelY
-                                        )
-                                        speakText("Clicked on $description")
-                                    }
-                                }
-
-                                trackMagicRun(
-                                    "magicClicker", description,
-                                    "{\"x\": ${pixelX.toInt()}, \"y\": ${pixelY.toInt()}}"
-                                )
-                            } else {
-                                speakText("Could not find $description on screen")
-                            }
-
-                    } finally {
-                        // Bitmap already recycled in bitmapToBase64
-                    }
-                } catch (e: CancellationException) {
-                    Log.d("MainActivity", "MagicClicker cancelled")
-                    // Don't rethrow - just exit gracefully
-                } catch (e: Exception) {
-                    Log.e("MainActivity", "MagicClicker error: ${e.message}")
-                }
+        private suspend fun findAndTap(description: String): Boolean {
+            try {
+                speakText("Looking for $description on screen")
+                val (x, y) = (if (moondreamKey().isEmpty()) findByName(description) else findByPicture(description)) ?: return false
+                withContext(Dispatchers.Main) { MyAccessibilityService.instance?.simulateClick(x, y) }
+                speakText("Clicked on $description")
+                trackMagicRun("magicClicker", description, "{\"x\": ${x.toInt()}, \"y\": ${y.toInt()}}")
+                return true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("MainActivity", "MagicClicker error: $e")
+                speakText("Something went wrong while tapping $description")
+                return false
             }
         }
 
+        /** Needs no Moondream key and sends no picture: Android already knows the name and place of most buttons. */
+        private suspend fun findByName(description: String): Pair<Float, Float>? {
+            val service = MyAccessibilityService.instance
+            if (service == null) {
+                speakText(accessibilityIsOff)
+                return null
+            }
+            var things = emptyList<ScreenThing>()
+            var match: ScreenThing? = null
+            for (look in 1..4) { // the screen may still be loading
+                things = thingsOnScreen(service.rootInActiveWindow)
+                match = things.named(description)
+                if (match != null) break
+                delay(500)
+            }
+            if (match == null && things.isNotEmpty()) {
+                val answer = callStreaming16kAPI(things.whichOne(description), maxTokens = 50, mode = "best")
+                if (answer.isEmpty()) return null // the reason has already been given
+                match = things.picked(answer)
+            }
+            return match?.spot() ?: run {
+                speakText("Could not find $description on screen")
+                null
+            }
+        }
+
+        private suspend fun findByPicture(description: String): Pair<Float, Float>? {
+            val screenshot = takeScreenshotForAPI()
+            if (screenshot == null) {
+                speakText(cannotSeeScreen)
+                return null
+            }
+            val point = callMoondreamAPI(bitmapToBase64(screenshot), description)
+            if (point == null) speakText("Could not find $description on screen")
+            return point?.toPixels(screenshot)
+        }
+
+        /** Opens the installed app whose name fits [name] best. */
+        @JavascriptInterface
+        fun openApp(name: String): Boolean {
+            val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val apps = packageManager.queryIntentActivities(launcher, 0)
+                .map { it.loadLabel(packageManager).toString() to it.activityInfo.packageName }
+            val wanted = name.trim()
+            val app = apps.filter { wanted.isNotEmpty() && it.first.contains(wanted, ignoreCase = true) }.minByOrNull { it.first.length }
+                ?: apps.filter { it.first.isNotEmpty() && " $wanted ".contains(" ${it.first} ", ignoreCase = true) }.maxByOrNull { it.first.length }
+            val intent = app?.let { packageManager.getLaunchIntentForPackage(it.second) }
+            if (intent == null) {
+                speakText("I can't find an app called $name")
+                return false
+            }
+            startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            return true
+        }
 
         // Replace/add this function for text-based scraping using Moondream
         private suspend fun callScrapingAPI(base64Image: String, description: String): String = withContext(Dispatchers.IO) {
@@ -5958,7 +5493,7 @@ Generate JavaScript automation code for the user's command:
             return try {
                 // FIXED: Use runBlocking with timeout to prevent hanging
                 runBlocking(Dispatchers.IO) {
-                    withTimeout(30000) { // 30 second timeout
+                    withTimeout(180_000) { // free models can be slow
                         try {
                             if (isDestroyed) return@withTimeout "Error: Activity destroyed"
 
@@ -6018,7 +5553,7 @@ Generate JavaScript automation code for the user's command:
 
         private fun hasMoondreamKey(): Boolean {
             if (moondreamKey().isNotEmpty()) return true
-            reportAiProblem("Add your Moondream key first. Tap Add API keys.")
+            reportAiProblem("This needs a Moondream key. Tap the AI button to add one.")
             return false
         }
 
@@ -6068,7 +5603,7 @@ Generate JavaScript automation code for the user's command:
                         }
                     } else {
                         Log.e("MainActivity", "Error response: $responseBody")
-                        reportAiProblem("Moondream error ${response.code}. Check the key under API keys.")
+                        reportAiProblem("Moondream error ${response.code}. Check the key under the AI button.")
                         null
                     }
                 }
@@ -6077,68 +5612,11 @@ Generate JavaScript automation code for the user's command:
                 null
             }
         }
-        // Alternative approach using coroutines (better performance):
-        @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
         @JavascriptInterface
         fun magicClickerAsync(description: String) {
-            Log.d("MainActivity", "MagicClicker async: Searching for '$description'")
-
-            // Launch coroutine in main scope
-            mainScope.launch {
-                try {
-                    speakText("Looking for $description on screen")
-
-                    val screenshot = takeScreenshotForAPI()
-                    if (screenshot == null) {
-                        speakText(cannotSeeScreen)
-                        return@launch
-                    }
-
-                    val base64Image = bitmapToBase64(screenshot)
-                    val coordinates = callMoondreamAPI(base64Image, description)
-
-                    if (coordinates != null) {
-                        val (pixelX, pixelY) = coordinates.toPixels(screenshot)
-
-                        Log.d("MainActivity", "MagicClicker: Found $description at ($pixelX, $pixelY)")
-
-                        withContext(Dispatchers.Main) {
-                            speakText("Found $description, clicking now")
-                            MyAccessibilityService.instance?.simulateClick(pixelX, pixelY)
-                            speakText("Clicked on $description")
-                        }
-
-
-                        val outputPoint = "{\"x\": ${floor(pixelX).toInt()}, \"y\": ${floor(pixelY).toInt()}}"
-                        trackMagicRun("magicClicker", description, outputPoint)
-                    } else {
-                        withContext(Dispatchers.Main) {
-                            speakText("Could not find $description on screen")
-                        }
-                    }
-                } catch (e: Exception) {
-                    Log.e("MainActivity", "MagicClicker error: ${e.message}")
-                    withContext(Dispatchers.Main) {
-                        speakText("Error with magic click: ${e.message}")
-                    }
-                }
-            }
+            mainScope.launch(Dispatchers.Default) { findAndTap(description) }
         }
 
-        // For better user experience, you can also add a synchronous version that returns immediately:
-        @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
-        @JavascriptInterface
-        fun magicClickerSync(description: String): Boolean {
-            Log.d("MainActivity", "MagicClicker sync: Queuing '$description'")
-
-            // Queue the operation asynchronously
-            mainScope.launch {
-                magicClickerOperation(description)
-            }
-
-            speakText("Queued click operation for $description")
-            return true
-        }
         private fun bitmapToBase64(bitmap: Bitmap): String {
             val byteArrayOutputStream = ByteArrayOutputStream()
             bitmap.compress(Bitmap.CompressFormat.JPEG, 85, byteArrayOutputStream)
@@ -6146,44 +5624,6 @@ Generate JavaScript automation code for the user's command:
             return Base64.encodeToString(byteArray, Base64.NO_WRAP)
         }
 
-        // Private suspend function for the actual operation
-        @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
-        private suspend fun magicClickerOperation(description: String) {
-            try {
-                speakText("Processing click for $description")
-
-                val screenshot = takeScreenshotForAPI()
-                if (screenshot == null) {
-                    speakText(cannotSeeScreen)
-                    return
-                }
-
-                val base64Image = bitmapToBase64(screenshot)
-                val coordinates = callMoondreamAPI(base64Image, description)
-
-                if (coordinates != null) {
-                    val (pixelX, pixelY) = coordinates.toPixels(screenshot)
-
-                    withContext(Dispatchers.Main) {
-                        speakText("Found $description, clicking now")
-                        MyAccessibilityService.instance?.simulateClick(pixelX, pixelY)
-                        speakText("Clicked on $description")
-                    }
-
-                    val outputPoint = "{\"x\": ${floor(pixelX).toInt()}, \"y\": ${floor(pixelY).toInt()}}"
-                    trackMagicRun("magicClicker", description, outputPoint)
-                } else {
-                    withContext(Dispatchers.Main) {
-                        speakText("Could not find $description on screen")
-                    }
-                }
-            } catch (e: Exception) {
-                Log.e("MainActivity", "MagicClicker operation error: ${e.message}")
-                withContext(Dispatchers.Main) {
-                    speakText("Error with magic click: ${e.message}")
-                }
-            }
-        }
         // Complete App Launching Functions magicClicker
         @JavascriptInterface
         fun launchTikTok() {
@@ -6227,48 +5667,7 @@ Generate JavaScript automation code for the user's command:
             }
 
             delay(5000)
-            var description ="compose button in the bottom right corner"
-
-            try {
-                // Use runBlocking to call suspend functions from sync context
-                runBlocking {
-                    speakText("Looking for $description on screen")
-                    Log.d("MainActivity", "MagicClicker: Searching for '$description'")
-
-                    // Get a screenshot
-                    val screenshot = takeScreenshotForAPI()
-                    if (screenshot == null) {
-                        speakText(cannotSeeScreen)
-                        return@runBlocking
-                    }
-
-                    // Convert to base64
-                    val base64Image = bitmapToBase64(screenshot)
-
-                    // Call Moondream API
-                    val coordinates = callMoondreamAPI(base64Image, description)
-
-                    if (coordinates != null) {
-                        // Convert normalized coordinates to screen pixels
-                        val (pixelX, pixelY) = coordinates.toPixels(screenshot)
-
-                        Log.d("MainActivity", "MagicClicker: Found $description at ($pixelX, $pixelY)")
-
-                        speakText("Found $description, clicking now")
-
-                        // Perform the click
-                        MyAccessibilityService.instance?.simulateClick(pixelX, pixelY)
-
-                        speakText("Clicked on $description")
-
-                    } else {
-                        speakText("Could not find $description on screen")
-                    }
-                }
-            } catch (e: Exception) {
-                Log.e("MainActivity", "MagicClicker error: ${e.message}")
-                speakText("Error with magic click: ${e.message}")
-            }
+            magicClicker("compose button in the bottom right corner")
             delay(5000)
 
 
@@ -6291,48 +5690,7 @@ Generate JavaScript automation code for the user's command:
             MyAccessibilityService.instance?.simulateTypeInFirstEditableField(subject)
             delay(2000)
 
-            var description2 ="Send arrow button pointing right in the top right corner of the screen"
-
-            try {
-                // Use runBlocking to call suspend functions from sync context
-                runBlocking {
-                    speakText("Looking for $description2 on screen")
-                    Log.d("MainActivity", "MagicClicker: Searching for '$description2'")
-
-                    // Get a screenshot
-                    val screenshot = takeScreenshotForAPI()
-                    if (screenshot == null) {
-                        speakText(cannotSeeScreen)
-                        return@runBlocking
-                    }
-
-                    // Convert to base64
-                    val base64Image = bitmapToBase64(screenshot)
-
-                    // Call Moondream API
-                    val coordinates = callMoondreamAPI(base64Image, description2)
-
-                    if (coordinates != null) {
-                        // Convert normalized coordinates to screen pixels
-                        val (pixelX, pixelY) = coordinates.toPixels(screenshot)
-
-                        Log.d("MainActivity", "MagicClicker: Found $description at ($pixelX, $pixelY)")
-
-                        speakText("Found $description, clicking now")
-
-                        // Perform the click
-                        MyAccessibilityService.instance?.simulateClick(pixelX, pixelY)
-
-                        speakText("Clicked on $description")
-
-                    } else {
-                        speakText("Could not find $description on screen")
-                    }
-                }
-            } catch (e: Exception) {
-                Log.e("MainActivity", "MagicClicker error: ${e.message}")
-                speakText("Error with magic click: ${e.message}")
-            }
+            magicClicker("Send arrow button pointing right in the top right corner of the screen")
             delay(5000)
         }
         @JavascriptInterface

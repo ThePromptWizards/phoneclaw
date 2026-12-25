@@ -74,7 +74,7 @@
                         android:layout_width="match_parent"
                         android:layout_height="48dp"
                         android:layout_marginTop="8dp"
-                        android:text="Add API keys"
+                        android:text="Connect AI (free)"
                         android:textColor="#cdd6f4"
                         android:textSize="14sp"
                         android:textStyle="bold"

@@ -2,25 +2,27 @@
 
 # PhoneClaw
 
-PhoneClaw is a voice agent that runs on your Android phone. Ask for something out loud, and it writes a short script, looks at the screen and taps through your apps to get it done.
+PhoneClaw is a voice agent that runs on your Android phone. Ask for something out loud, and it writes a short script, reads the screen and taps through your apps to get it done. It can run on free AI models, with no card and no keys to copy.
 
 This is The Prompt Wizards' build of [PhoneClaw by rohanarun](https://github.com/rohanarun/phoneclaw), repaired to work on current phones.
 
 > [!NOTE]
-> **Early build.** It works in an Android simulator with stand-ins for the AI services. It has not been confirmed on a physical phone yet.
+> **Early build.** It works in an Android simulator with stand-ins for the AI services. It has not been confirmed on a physical phone, or with the live AI services, yet.
 
 ## How it works
 
 ```mermaid
 flowchart LR
   A([You speak]) --> B[An AI model<br>writes a script]
-  B --> C[The app takes<br>a screenshot]
-  C --> D[Moondream finds<br>the button]
+  B --> C[The app reads<br>the screen]
+  C --> D[It finds<br>the right button]
   D --> E[The app taps it]
   E -- next step --> C
 ```
 
-The script comes from a model on [OpenRouter](https://openrouter.ai): Gemini 3.8 Flash by default, or any model you choose. [Moondream](https://moondream.ai) finds things on the screen from a plain description, such as "the blue post button". Taps go through Android's accessibility service, so the phone doesn't need root.
+The script comes from a model on [OpenRouter](https://openrouter.ai). Signing in from the app sets it to free models, and you can switch to any other model.
+
+Android already knows the name and place of most buttons, so the app uses those first and asks the AI only when a name isn't an exact match. If you add a [Moondream](https://moondream.ai) key, it finds buttons by how they look instead, which helps in games and apps that don't name their buttons. Taps go through Android's accessibility service, so the phone doesn't need root.
 
 ## Install
 
@@ -36,7 +38,7 @@ The script comes from a model on [OpenRouter](https://openrouter.ai): Gemini 3.8
 
 2. **Turn it on.** PhoneClaw opens Android's Accessibility page. Switch it on there, and allow the microphone. If Android says "Restricted setting", go to **Settings → Apps → PhoneClaw → ⋮ → Allow restricted settings** and try again.
 
-3. **Add your keys.** Tap **Add API keys** and paste a key from [OpenRouter](https://openrouter.ai/keys) and one from [Moondream](https://moondream.ai).
+3. **Connect the AI.** Tap **Connect AI (free)**, then **Sign in free with OpenRouter**, and approve it in the browser. The app gets its own key and switches to free models. You can also paste your own keys there.
 
 4. **Tap to Speak.** Start with something harmless, such as "open YouTube".
 
@@ -45,7 +47,10 @@ On Android 10 and older, the app also asks to record the screen each time it ope
 ## Before you rely on it
 
 - **It acts right away.** Nothing asks you to confirm before it runs what the AI wrote.
-- **It sends what it sees.** Your commands go to OpenRouter and screenshots go to Moondream, so close anything private first. Your keys stay on the phone and are left out of backups.
+- **It sends what it sees.** Your commands go to OpenRouter. So do the names of things on the screen when it needs help finding one, and a screenshot when it has to answer a question about the screen. With a Moondream key, screenshots go to Moondream too. Close anything private first.
+- **Free models may keep what they're sent.** Some also use it for training. Your OpenRouter [privacy settings](https://openrouter.ai/settings/privacy) control this.
+- **Free use has a daily limit.** OpenRouter allows about 50 free requests a day. Each command uses one or more. A scheduled task keeps the script that worked, so it doesn't need a new one each time.
+- **Your key stays on the phone** and is left out of backups. You can cancel it at any time in your [OpenRouter keys](https://openrouter.ai/keys).
 - **The phone must be on and unlocked.** Scheduled tasks stop if you swipe the app away.
 - **Some shortcuts for specific apps can miss.** They use fixed positions measured on a 720×1600 phone.
 - **Leave "Let cheatlayer.com run scripts on this phone" off** unless you trust the original author's server with full control of your phone.
@@ -54,8 +59,10 @@ On Android 10 and older, the app also asks to record the screen each time it ope
 
 | | Now |
 |---|---|
-| **Keys** | You enter your own in the app. None are built in. |
-| **Models** | The old default was retired in June 2026. Gemini 3.8 Flash replaces it, with a free option and custom model IDs. |
+| **Keys** | One tap signs you in and gets a key. You can also paste your own. None are built in. |
+| **Models** | The old default was retired in June 2026. Free models, Gemini 3.8 Flash and custom model IDs replace it. |
+| **Finding buttons** | It works without Moondream, and the AI is now told that it can open any app and tap anything on the screen. Before, it never was. |
+| **Scripts** | A script that can't run goes back to the AI once with the reason, before anything is touched. Each tap finishes before the next step starts. |
 | **Taps** | Positions scale to your screen instead of assuming one phone model. |
 | **Seeing the screen** | On Android 11 and newer, it takes a fresh screenshot every time it looks. Before, it could act on an outdated picture. |
 | **Errors** | It says out loud what went wrong instead of reporting success. |
@@ -67,7 +74,8 @@ PhoneClaw's scripts are JavaScript, which the original project calls ClawScript.
 
 | Function | What it does |
 |---|---|
-| `magicClicker(description)` | Finds something on the screen and taps it |
+| `openApp(name)` | Opens an installed app by its name |
+| `magicClicker(description)` | Finds something on the screen, taps it and returns whether it was found |
 | `magicScraper(description)` | Answers a question about what is on the screen |
 | `speakText(text)` | Reads text aloud |
 | `delay(ms)` | Waits |
@@ -75,7 +83,9 @@ PhoneClaw's scripts are JavaScript, which the original project calls ClawScript.
 | `clearSchedule()` | Removes all scheduled tasks |
 
 ```js
-magicClicker("Search button");
+openApp("YouTube");
+delay(4000);
+magicClicker("Search");
 delay(1500);
 var title = magicScraper("The title of the first result");
 speakText("The first result is " + title);
