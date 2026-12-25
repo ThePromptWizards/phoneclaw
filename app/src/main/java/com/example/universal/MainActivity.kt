@@ -1295,22 +1295,23 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
     private fun signInToOpenRouter() {
         val app = applicationContext
         val settings = sharedPreferences
-        signIn?.cancel()
+        val previous = signIn
         // Outlives this screen, because Android may recreate it while the browser is open.
         val attempt = signInScope.async {
-            val key = OpenRouter.signIn(
-                open = { page -> withContext(Dispatchers.Main) { openSignInPage(page) } },
-                approved = {
-                    app.startActivity(
-                        Intent(app, MainActivity::class.java)
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                    )
-                }
-            )
-            settings.edit().apply {
-                putString(KEY_OPENROUTER_API_KEY, key)
-                if (!settings.contains(KEY_OPENROUTER_MODEL)) putString(KEY_OPENROUTER_MODEL, OpenRouter.FREE)
-            }.apply()
+            previous?.cancelAndJoin()
+            SignInService.start(app)
+            try {
+                val key = OpenRouter.signIn(
+                    open = { page -> withContext(Dispatchers.Main) { openSignInPage(page) } },
+                    approved = { app.startActivity(SignInService.backToPhoneClaw(app)) }
+                )
+                settings.edit().apply {
+                    putString(KEY_OPENROUTER_API_KEY, key)
+                    if (!settings.contains(KEY_OPENROUTER_MODEL)) putString(KEY_OPENROUTER_MODEL, OpenRouter.FREE)
+                }.apply()
+            } finally {
+                SignInService.stop(app)
+            }
         }
         signIn = attempt
         followSignIn(attempt)
