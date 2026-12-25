@@ -1116,9 +1116,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
             return
         }
 
-        if (!::speechRecognizer.isInitialized) {
-            initializeSpeechRecognition()
-        }
+        // Connects afresh every time: when the phone's voice service restarts, for example because the
+        // Google app was updated, an older connection fails on every tap from then on.
+        initializeSpeechRecognition()
 
         try {
             isCurrentlyListening = true
@@ -3388,13 +3388,18 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener, Recogniti
         val errorMessage = when (error) {
             SpeechRecognizer.ERROR_AUDIO -> "Audio recording error"
             SpeechRecognizer.ERROR_CLIENT -> "Client error"
-            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Insufficient permissions"
+            // PhoneClaw checks its own permission before it listens, so this is about the phone's voice service.
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Your phone's voice service (usually the Google app) needs microphone permission"
             SpeechRecognizer.ERROR_NETWORK -> "Network error"
             SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network timeout"
             SpeechRecognizer.ERROR_NO_MATCH -> "No speech match"
             SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Recognition service busy"
             SpeechRecognizer.ERROR_SERVER -> "Server error"
             SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech input"
+            SpeechRecognizer.ERROR_TOO_MANY_REQUESTS -> "Your phone's voice service is overloaded"
+            SpeechRecognizer.ERROR_SERVER_DISCONNECTED -> "Your phone's voice service stopped"
+            SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+            SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> "Voice typing isn't set up for your phone's language"
             else -> "Unknown error: $error"
         }
 
